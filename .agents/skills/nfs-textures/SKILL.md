@@ -19,6 +19,9 @@ or another functional map. A white RGB image with varying alpha can be a valid
 opacity texture; a tiny gradient can be functional data rather than low-quality
 artwork. Do not add detail or transparency without understanding its meaning.
 
+Use [nfs-track-inspection](../nfs-track-inspection/SKILL.md) when a reported track
+surface must be mapped to its material, UVs or sampling density before editing.
+
 Map each physical file/entry to its editable image and consumers. Shared artwork
 can appear in several containers; quality levels or material variants can select
 different entries. Deduplicate editing work while preserving all required
@@ -53,6 +56,8 @@ Read [alpha, sampling and seam guidance](references/alpha-and-seams.md) for
 cutouts, repeating surfaces, atlas boundaries and mipmaps. For a layered horizon
 texture specifically, also read [horizon atlases](references/horizon-atlases.md).
 These are specialized examples of the texture workflow, not a required mod type.
+For road paint over replacement pavement, read
+[road marking coverage and registration](references/road-markings.md).
 
 ## Validate appearance and delivery
 

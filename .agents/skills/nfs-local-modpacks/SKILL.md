@@ -77,6 +77,8 @@ An existing session retains its selected manifest and resident resources.
 Use [browser verification](references/browser-verification.md) for precise
 manifest, resident-byte and screenshot checks, including the "old textures"
 diagnostic sequence. Do not clear saves as an asset-cache troubleshooting step.
+Use [nfs-browser-track-preview](../nfs-browser-track-preview/SKILL.md) to reach a
+specific surface, select a profile and inspect it in photo mode.
 
 ## Deliver without stale artifacts
 
@@ -91,3 +93,7 @@ Report the local catalog name, how to select it, changed scope, actual checks an
 remaining visible defects. Distinguish asset comparisons from gameplay checks.
 Stop only task-owned test processes. No full application build is needed for an
 asset-only revision if the existing browser build supports the overlay path.
+
+For work spanning sessions, use [session handoff](references/session-handoff.md)
+to record the accepted baseline, candidate stage, evidence and remaining work
+without copying large transcripts or private assets into shared instructions.

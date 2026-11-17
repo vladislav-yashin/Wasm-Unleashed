@@ -59,11 +59,11 @@ Do not weaken content verification or erase IndexedDB saves to bypass diagnosis.
 
 ## Inspect appearance and record limits
 
-Use photo mode for a stable view: see `crates/nfs-game/src/photo.rs` and
-`crates/open-unleashed/src/photo.rs` for current controls. F11 or K enters on
-Linux/Windows; use K where F11 is reserved. WASD moves, Q/E changes elevation,
-arrows rotate, Shift speeds movement, and R resets the camera. Prefer the
-on-screen help over remembered key codes or coordinates.
+For a focused track view, follow
+[nfs-browser-track-preview](../../nfs-browser-track-preview/SKILL.md) for profile
+selection, photo-mode entry, controls and optional temporary scene fixtures.
+Check `crates/open-unleashed/src/app/photo.rs` for current entry rules rather
+than assuming that a photo key can enter from an unpaused race.
 
 For a reported texture defect, inspect the affected surface and a nearby
 view/distance sufficient to separate artwork from UV, filtering or material

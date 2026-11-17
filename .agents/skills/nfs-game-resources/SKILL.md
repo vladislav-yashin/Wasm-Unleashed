@@ -69,6 +69,11 @@ for hardcoded paths, assumed dimensions and stale entry mappings. Parameterize
 source/output roots and derive validation counts from the current inventory.
 Store baseline hashes and validation evidence with each pack.
 
+For repeated inspection or targeted FSH rebuilds, read
+[resource probes](references/resource-probes.md) before reusing a helper or
+promoting it into a shared tool. For track material/UV mapping, use
+[nfs-track-inspection](../nfs-track-inspection/SKILL.md).
+
 For registration and loaded-version checks, use
 [nfs-local-modpacks](../nfs-local-modpacks/SKILL.md). For texture semantics, image
 editing, cutouts and sampling, use [nfs-textures](../nfs-textures/SKILL.md).
