@@ -58,6 +58,8 @@ texture specifically, also read [horizon atlases](references/horizon-atlases.md)
 These are specialized examples of the texture workflow, not a required mod type.
 For road paint over replacement pavement, read
 [road marking coverage and registration](references/road-markings.md).
+For a pack-wide revision that mixes shared materials and atlas edits, read
+[batch texture revisions](references/batch-revisions.md).
 
 ## Validate appearance and delivery
 
