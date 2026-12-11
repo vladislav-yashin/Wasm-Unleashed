@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use nfs_platform::time::Instant;
-use winit::window::Window;
+use nfs_window::window::Window;
 
 /// The two movies in the order 0x4DD600 plays them: `"%searts-av.mad"` (0x5D99BC) and, in
 /// 0x4DD4A0, `"%sinPC-av.mad"` (0x5D998C), over the movie directory `[0x65B32C]`. A missing one is
@@ -58,6 +58,9 @@ pub struct IntroRun {
     /// 0x4DC140's tail: after the movie the call waits until no mouse button is down (and the key
     /// ring is empty) — the front end's idle re-roll; the start-up's 0x4DD600 has no such wait
     wait_release: bool,
+    /// **PLATFORM GLUE** (D67): a start that asked for full screen shows black until the window has entered it (or 5 s),
+    /// so the first movie is not frozen by the system's full-screen transition
+    pub hold: Option<Instant>,
 }
 
 impl IntroRun {
@@ -69,7 +72,7 @@ impl IntroRun {
             tracing::warn!("start-up movies: the decoder's tables could not be read (madtables.bin / nfs5.exe)");
         }
         window.request_redraw();
-        Self { window, renderer, files, tables, movie: None, blank: 0, tex: None, keys: VecDeque::new(), buttons: [false; 4], t0: Instant::now(), wait_release: false }
+        Self { window, renderer, files, tables, movie: None, blank: 0, tex: None, keys: VecDeque::new(), buttons: [false; 4], t0: Instant::now(), wait_release: false, hold: None }
     }
 
     /// **0x4DC140** — `FEMainScreen`'s idle re-roll (0x510210): 0x4DD4A0's `inPC-av.mad` alone (a
@@ -113,6 +116,20 @@ impl IntroRun {
 
     /// One redraw. `true` once both movies are over.
     pub fn frame(&mut self, audio: Option<&nfs_audio::AudioOutput>, camera: &Camera) -> bool {
+        if let Some(since) = self.hold {
+            if self.window.is_fullscreen() || since.elapsed().as_secs_f32() > 5.0 {
+                tracing::info!(waited_ms = since.elapsed().as_millis() as u64, fullscreen = self.window.is_fullscreen(), "start-up movies: full screen wait over (D67)");
+                self.hold = None;
+                self.t0 = Instant::now();
+            } else {
+                let scene = Scene { clear_color: [0.0, 0.0, 0.0, 1.0], ..Scene::default() };
+                if let Err(e) = self.renderer.render(&scene, camera) {
+                    tracing::error!(error = %e, "start-up movie render failed");
+                }
+                self.window.request_redraw();
+                return false;
+            }
+        }
         if self.movie.is_none() && self.blank == 0 {
             let Some(path) = self.files.pop_front() else {
                 // 0x4DC140 (0x4DC146…0x4DC16E): the loop runs while any of the mouse's four buttons is down
@@ -152,7 +169,10 @@ impl IntroRun {
                 // the sound starts once the ring is full, then the clock (0x4DCB8F…0x4DCC19); the
                 // library plays it at its own level — 0x567550 takes none; a stream voice, started
                 // at priority 0x65 (0x5612A0) and so never stolen
-                *voice = audio.and_then(|a| {
+                // PORT-DEVIATION (host-side timing): a muted run's offline mixer (no device) never advances a voice's
+                // position, so a movie synced to its sound would hold its first frame forever; without a device the
+                // movie plays on the wall clock, as the player already does for a movie without sound
+                *voice = audio.filter(|a| a.has_device()).and_then(|a| {
                     let pcm = nfs_formats::schl::decode_all(&nfs_formats::mad::audio_track(data)).ok()?;
                     let clip = nfs_audio::mixer::Clip { rate: pcm.rate, channels: pcm.channels, samples: pcm.samples, loop_range: None, gain: 1.0, bend_cents: 0, fx_send: pcm.fx_send, priority: nfs_audio::mixer::STREAM_PRIORITY, pan: pcm.pan, pan_scale: pcm.pan_scale, records: Vec::new(), layers: Vec::new(), tables: Vec::new() };
                     Some(a.play_word(Arc::new(clip), 1.0, nfs_audio::resample::PITCH_UNIT, 0x40, 0, false))

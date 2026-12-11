@@ -70,6 +70,8 @@ pub(crate) struct Hud {
     /// The height the billboard currently has while it opens (`HBillBoard +0xE8`, see
     /// [`Hud::billboard`]); set by the caller before a post-race page is drawn
     pub(crate) billboard_h: std::cell::Cell<f32>,
+    /// PORT-DEVIATION D64: the pad button icons to draw beside the dialogs' actions (`None` = no standard pad), set each frame
+    pub(crate) pad_icons: std::cell::Cell<Option<crate::app::pad::glyphs::PadIcons>>,
     /// `[0x606AC8]` now and at the billboard's creation, for its strips' moving split
     pub(crate) billboard_clock: std::cell::Cell<(u64, u64)>,
     /// `DISPLAYCOLORS` (0x4204F0, `Display.DispCols`): 0xCCFAB400 orange, 0xCCFF0606 red, 0xCC1EE605
@@ -144,6 +146,11 @@ pub(crate) struct Hud {
     pub(crate) congrats: CongratsTex,
     /// `HMissionSummary`'s portraits: `factorypeople.fsh`, 54×64, one per narrator (0x428A19)
     pub(crate) portraits: [Option<TextureId>; 6],
+    /// The race pointer `[0x60CA7C]`: the HUD setup 0x424460 makes it at 0x425268 as
+    /// `HGraphicVisual` 0x422DF0("Pointer", entry 0, at (0, 0), 32 × 32 `[0x5B2BE8]`/`[0x5B2BEC]`,
+    /// buffered `+0xF4` = 0, not centred `+0x108` = 0) from `DashHud/Pointer.fsh` — its one entry,
+    /// a 32 × 32 arrow with the tip in the top-left corner. Drawn by [`Hud::race_pointer`].
+    pub(crate) pointer: Option<TextureId>,
 }
 
 /// What `HPosition` adds to a row in a network race (FEGAME_TYPE 3): the badge tint and, for a
@@ -502,7 +509,7 @@ pub(crate) struct TraySlide {
 }
 
 /// The race HUD's state the in-race toggle keys change (`controls.md` §4.170, read 2026-09-27):
-/// the "HUD is live" flag and the runtime copies of three `nfs5-2.hud` options.
+/// the "HUD is live" flag and the runtime copies of four `nfs5-2.hud` options.
 ///
 /// `HUD_init` 0x41E170 loads the `nfs5-1.hud` / `nfs5-2.hud` records (the profile copies the
 /// Display screen writes through 0x4CB860 → 0x41EA50) and sets `[0x60C970] = 1` (0x41E1CB) only
@@ -520,6 +527,9 @@ pub(crate) struct HudKeys {
     pub(crate) live: bool,
     /// cfg2`+0x40` MAP: 0 off, 1 rotating, 2 static, 3 radar.
     pub(crate) map: usize,
+    /// cfg2`+0x44` MAPSCALE, 0…4: the map's zoom (0x41E9C0); keypad − (`I_ZOOMINMAP`, 0x41E620) and + (`I_ZOOMOUTMAP`,
+    /// 0x41E5E0) step it ([`Self::zoom_in_map`] / [`Self::zoom_out_map`]).
+    pub(crate) mapscale: usize,
     /// `[0x60C821]` / `[0x60C824]`: F7's (or F5's) suspend 0x41E6E0 keeps the MAP it zeroed; the
     /// restore 0x41E690 puts it back, or 1 when nothing was kept (0x41E6CB). `HUD_init` clears
     /// the flag (0x41E29A).
@@ -539,8 +549,18 @@ pub(crate) struct HudKeys {
 }
 
 impl HudKeys {
-    pub(crate) fn new(map: usize, rearview: bool, boxes: bool) -> Self {
-        Self { live: true, map, map_kept: None, rearview, map_at_hide: false, mirror_at_hide: false, boxes }
+    pub(crate) fn new(map: usize, mapscale: usize, rearview: bool, boxes: bool) -> Self {
+        Self { live: true, map, mapscale, map_kept: None, rearview, map_at_hide: false, mirror_at_hide: false, boxes }
+    }
+
+    /// **0x41E620** (`I_ZOOMINMAP`, keypad −, through 0x427600): MAPSCALE 0 → 2, otherwise one up, at most 4.
+    pub(crate) fn zoom_in_map(&mut self) {
+        self.mapscale = if self.mapscale == 0 { 2 } else { (self.mapscale + 1).min(4) };
+    }
+
+    /// **0x41E5E0** (`I_ZOOMOUTMAP`, keypad +, through 0x427630): MAPSCALE one down, at least 1.
+    pub(crate) fn zoom_out_map(&mut self) {
+        self.mapscale = self.mapscale.saturating_sub(1).max(1);
     }
 
     /// 0x41E6E0: MAP kept and zeroed.
@@ -702,7 +722,7 @@ impl App {
         self.hud_cfg_ensure();
         // the layout the draw picks (`SCREEN_LAYOUTS`, `Display.ScreenLayout`)
         let layout = self.choice_index(choice::DISPLAY_SCREEN_LAYOUT).map_or(0, |(i, _)| i.min(3));
-        let cache = self.hud_cfg.borrow();
+        let cache = self.hud_state.hud_cfg.borrow();
         let stored = cache.cfg.as_ref().and_then(|c| c.find(layout, w, h).map(|i| c.stored_positions(i)));
         Hud::set_stored(layout, stored);
     }

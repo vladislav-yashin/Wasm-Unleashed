@@ -10,7 +10,8 @@ impl App {
     /// A browser cannot close its own tab, so the shell is told first: it flushes the saves, leaves
     /// fullscreen and replaces the game with the site's home page. Scripted and diagnostic runs
     /// keep calling `event_loop.exit` directly — they are not a player's exit.
-    pub(crate) fn quit_game(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn quit_game(&mut self, event_loop: &LoopCtl) {
+        self.fe_quit_save();
         self.input.release_all();
         // stop Web Audio before the event loop goes away; the shell may wait a moment for IndexedDB
         self.snd.audio = None;

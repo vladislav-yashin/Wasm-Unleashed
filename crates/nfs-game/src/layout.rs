@@ -53,6 +53,7 @@ pub mod glints;
 mod input;
 mod lists;
 mod movie;
+pub mod pad;
 pub mod loading;
 pub mod nav;
 mod parts;
@@ -293,6 +294,27 @@ impl Typing {
 /// The design space every `.lay` is authored in.
 pub const DESIGN: (f32, f32) = (640.0, 480.0);
 
+/// The 4:3 design letterboxed (pillar-boxed) inside a window of `aspect`: `(fw, x0)`, the design's width and left edge in
+/// screen widths (`(1, 0)` at 4:3 and narrower).
+#[inline]
+pub fn design_pillarbox(aspect: f32) -> (f32, f32) {
+    let design_aspect = DESIGN.0 / DESIGN.1;
+    if aspect > design_aspect { (design_aspect / aspect, (1.0 - design_aspect / aspect) * 0.5) } else { (1.0, 0.0) }
+}
+
+/// Map a design-space rectangle into sprite coordinates, pillar-boxing the 4:3 design inside a window of aspect
+/// `aspect`: the position `x` in screen widths, `y` and the size in screen heights.
+pub fn design_place(aspect: f32, x: f32, y: f32, w: f32, h: f32) -> ([f32; 2], [f32; 2]) {
+    let (fw, x0) = design_pillarbox(aspect);
+    ([x0 + x / DESIGN.0 * fw, y / DESIGN.1], [w / DESIGN.1, h / DESIGN.1])
+}
+
+/// The inverse of [`design_place`] for a point: the window's `(u, v)` (0..1 across / down) back to design coordinates.
+pub fn design_unplace(aspect: f32, u: f32, v: f32) -> (f32, f32) {
+    let (fw, x0) = design_pillarbox(aspect);
+    ((u - x0) / fw * DESIGN.0, v * DESIGN.1)
+}
+
 /// One event of the tournament a `NFS5.TrackSmall2dSpline` watches, as the widget needs it.
 ///
 /// `FETrackSmall2dSpline::update` (0x4FCB40) asks its `Tournament.Tournament` accessor which
@@ -359,6 +381,9 @@ pub struct LayoutScreen {
     /// `[0x690794]` and `[0x690790]`: the shape the clock belongs to and the millisecond it was
     /// first requested, restamped when the request changes (0x4E1CCD…0x4E1CE9)
     cursor_shape_at: std::cell::Cell<(usize, u32)>,
+    /// Set while the front end composes several screens into one frame ([`Self::hold_cursor`]): the pointer is then drawn
+    /// once, last, by [`Self::pointer_sprite`], not at the end of each screen's own list.
+    cursor_held: std::cell::Cell<bool>,
     /// the stamp the two arms of 0x4E1D3E keep for each other: the button state and the
     /// millisecond it last changed
     cursor_btn_at: std::cell::Cell<(bool, u32)>,
@@ -497,6 +522,8 @@ pub struct LayoutScreen {
     /// where the pointer is, in design coordinates, when it is over the window at all
     /// (`RE/notes/controls.md` §4.39)
     cursor: Option<(f32, f32)>,
+    /// PORT-DEVIATION D54: the pointer is the pad's virtual one, so a closed combo under it wears a mark
+    pad_mark: bool,
     /// set by [`claim_pointer`](Self::claim_pointer) while a sibling panel holds the window's hit
     /// (EV3): this screen then sees no pointer, though it keeps the one it was handed
     denied: bool,
@@ -545,6 +572,8 @@ pub struct LayoutScreen {
     /// `[this+0x144]` — the handle the pointer is **over**, which slot 8 writes whenever nothing
     /// is held (0x51BD02). The draw paints that one amber and the rest dark red.
     dz_hover: Option<(usize, u32)>,
+    /// the pad's handle on a dead-zone bar: the `.Max` pair (true) or the `.Min` pair (D54, PAD-SLIDERS)
+    dz_pad_max: bool,
     /// `Camera.Current` — which of the four camera slots is on, for `NFS5.CAMERASELECT` (§4.89)
     camera_current: usize,
     /// `Camera.1 … Camera.4` — the view each of the four camera slots holds (0x4E4D40 registers
@@ -837,6 +866,88 @@ pub enum ListRow {
     /// row y)` — `0x4D9280(x + 4, y, 15, 10, 0x4D87F0(colour, alpha))` then the outline
     /// `0x4D9200` of `0x4D87E0(alpha)` (0x4BC0C8…0x4BC116). The swatch is `(anchor, dx, rgba)`.
     Racer(Vec<ListCell>, Option<(String, f32, [u8; 4])>),
+    /// One car of a car accessor's drop-down, drawn whole by the accessor's own row painter —
+    /// its headings included, so a heading is extra height on the car's row and never a row of
+    /// its own (one accessor index per row, as slot 26 counts them). See [`CarRow`].
+    Car(Box<CarRow>),
+}
+
+/// Which car painter a [`ListRow::Car`] is: `FEOwnedCarAccessor`'s slot 43 **0x4F5D10** (the
+/// garage, with the car's paint swatch) or `FEGenericCarAccessor`'s slot 45 **0x4F3510** (the
+/// catalogue). `RE/notes/layouts.md` "The car drop-downs".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CarRowKind {
+    /// The swatch is `FECar+0x674`, the car's exterior colour, as the accessor dword's RGBA.
+    Owned { swatch: [u8; 4] },
+    Catalogue,
+}
+
+/// A car row's content (`ListRow::Car`).
+///
+/// Both painters take the drop-down's `(row, font, x, y, w, inset 3.0, text, bar)` (0x4C687D…
+/// 0x4C68F5) and lay out, from the top:
+///
+/// * `banner` — `FEMergedCarListAccessor`'s own band over its first garage row (`FEStrings` 570
+///   `OWNED`, 0x4F4AFD…0x4F4BB2) and over its first catalogue row (571 `FACTORY STOCK`,
+///   0x4F4C0C…0x4F4CC1), 13 px (slot 26 0x4F4D40 adds 13 to exactly those two rows);
+/// * `headings` — the era (on an era change or at row 0) and the class (on a class change too),
+///   each two black rules 13 apart, the name centred in black in `Univers7b` and the 0x521400
+///   bevel `(x, y + 1, w, 12, fade, 2)`; the painter steps 13 per heading, while the row height
+///   costs `heading_h` each — 14 for the garage (0x4F60F0: 42 / 28 / 14), 13 for the catalogue
+///   (0x4F39E0: 40 / 27 / 14);
+/// * the car's line: the bar `(x, y, w, 14, bar)`, the owned car's 10 × 10 swatch at
+///   `(x + inset, y + 2)` outlined black, the first three characters of the display name (the
+///   model year, `'59`) in white at `year_x`, a black one-pixel column rule at `sep_x`, and the
+///   rest of the name (`display_name + 4`) in the row's text colour at `inset + sep_x`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarRow {
+    pub kind: CarRowKind,
+    pub banner: Option<String>,
+    pub headings: Vec<String>,
+    pub year: String,
+    pub name: String,
+    /// the column rule runs 16 px (into the next row) instead of 14: the garage painter on every
+    /// row but its list's last (0x4F6049…0x4F6070)
+    pub rule_joins: bool,
+    /// the column rule runs 100 px down past the last row: both painters on their list's last
+    /// row when their ninth argument is set — 1 from their own slot 15 (0x4F5CD4, 0x4F34D4) and
+    /// from the merged list's catalogue half (0x4F4CDB), 0 for its garage half (0x4F4BCD)
+    pub rule_tail: bool,
+}
+
+impl CarRow {
+    /// The band over the heading block (0x4F4B19: `y + 13`).
+    pub const BANNER_H: f32 = 13.0;
+    /// The painter's step per heading, `[0x5B7734]` = 13.0.
+    pub const HEADING_STEP: f32 = 13.0;
+
+    /// What one heading costs in row height: 14 in the garage (0x4F60F0), 13 in the catalogue (0x4F39E0).
+    pub fn heading_h(&self) -> f32 {
+        match self.kind {
+            CarRowKind::Owned { .. } => LIST_ROW_H,
+            CarRowKind::Catalogue => Self::HEADING_STEP,
+        }
+    }
+
+    /// The year's x and the column rule's x, from the row's left edge with the 3.0 inset:
+    /// the garage's year at `inset + 12` (`[0x5B240C]`) and rule at 34 (`[0x5B7918]`, 0x4F5FED),
+    /// the catalogue's year at `inset` and rule at 22 (`[0x5B265C]`, 0x4F379E).
+    pub fn columns(&self, inset: f32) -> (f32, f32) {
+        match self.kind {
+            CarRowKind::Owned { .. } => (inset + 12.0, 34.0),
+            CarRowKind::Catalogue => (inset, 22.0),
+        }
+    }
+
+    /// The y of the car's own 14 px line within the row: under the banner and the headings.
+    pub fn line_y(&self) -> f32 {
+        self.banner.as_ref().map_or(0.0, |_| Self::BANNER_H) + self.headings.len() as f32 * Self::HEADING_STEP
+    }
+
+    /// Slot 26: 14, plus each heading's cost, plus the merged list's band.
+    pub fn height(&self) -> f32 {
+        LIST_ROW_H + self.headings.len() as f32 * self.heading_h() + self.banner.as_ref().map_or(0.0, |_| Self::BANNER_H)
+    }
 }
 
 impl ListRow {
@@ -850,6 +961,7 @@ impl ListRow {
             ListRow::GroupHeading(_) => LIST_ROW_H,
             // `FEColourAccessor` keeps the base slot 26, 0x4BC700
             ListRow::Swatch(_) | ListRow::CustomColour(_) => LIST_ROW_H,
+            ListRow::Car(c) => c.height(),
         }
     }
 }
@@ -956,9 +1068,7 @@ fn tint(c: [u8; 4]) -> [f32; 4] {
 }
 
 /// An `0xAARRGGBB` colour word as [`tint`] takes it.
-fn argb(c: u32) -> [f32; 4] {
-    tint([(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8])
-}
+use crate::colour::argb_rgba as argb;
 
 /// `NFS5.MOVIECIRCLE`'s flash frames and its two run fonts (0x4CDE99, 0x4CDED3).
 const MOVIE_FLASHES: &str = "circles.fsh";
@@ -1074,7 +1184,7 @@ impl LayoutScreen {
     /// they reference.
     pub fn load(r: &mut Renderer, paths: &GamePaths, name: &str) -> anyhow::Result<Self> {
         let controls = Arc::new(load_controls(paths));
-        let fe_strings = Arc::new(load_strings(paths));
+        let fe_strings = Arc::new(if crate::enhanced::enabled() { crate::enhanced::with_extras(load_strings(paths)) } else { load_strings(paths) });
         let mut screen = Self::load_one(r, paths, name, controls.clone(), fe_strings.clone())?;
         if let Some(bg) = screen.layout.screen().and_then(|s| s.get("screen")).and_then(background_layout) {
             match Self::load_one(r, paths, bg, controls, fe_strings) {
@@ -1131,6 +1241,7 @@ impl LayoutScreen {
                         g.set_overlay(true);
                         Self::load_children(r, paths, &mut g, 1);
                         g.hud_preview = self.hud_preview.clone();
+                        self.inherit_deadzone(&mut g);
                         self.groups.insert(i, Box::new(g));
                     }
                     Err(e) => {
@@ -1144,6 +1255,29 @@ impl LayoutScreen {
         let mut keys: Vec<usize> = self.groups.keys().copied().collect();
         keys.sort_unstable();
         keys.into_iter().any(|k| self.groups.get_mut(&k).is_some_and(|g| g.set_panel(r, paths, name, open)))
+    }
+
+    /// ENHANCEMENT framework (`crate::enhanced`): replace the content of the `NFS5.PANEL` named
+    /// `name` (here or in a panel this screen holds) with the layout `file` — the «Улучшения» panel's
+    /// page button. The panel keeps its place and its open / closed state. Answers whether found.
+    pub fn swap_panel(&mut self, r: &mut Renderer, paths: &GamePaths, name: &str, file: &str) -> bool {
+        let found = self.layout.elements.iter().position(|e| e.class == "NFS5.PANEL" && e.get("name").is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        if let Some(i) = found {
+            if let Ok(mut g) = Self::load_one(r, paths, file, self.controls.clone(), self.fe_strings.clone()) {
+                g.set_overlay(true);
+                Self::load_children(r, paths, &mut g, 1);
+                g.hud_preview = self.hud_preview.clone();
+                self.inherit_deadzone(&mut g);
+                self.groups.insert(i, Box::new(g));
+                // the new group read the pointer's absolute pair for itself; hand it over again
+                let at = self.cursor;
+                self.place_cursor(at);
+            }
+            return true;
+        }
+        let mut keys: Vec<usize> = self.groups.keys().copied().collect();
+        keys.sort_unstable();
+        keys.into_iter().any(|k| self.groups.get_mut(&k).is_some_and(|g| g.swap_panel(r, paths, name, file)))
     }
 
     fn load_children(r: &mut Renderer, paths: &GamePaths, screen: &mut Self, depth: usize) {
@@ -1232,16 +1366,56 @@ impl LayoutScreen {
         screen.place_cursor(at);
     }
 
+    /// The screen attributes (section 0: `screen`, `room`, `callbacklist`, `musicfile`, …) of the
+    /// layout `name`, without building it. 0x4E0F90 makes the screen object when 0x4D5DF0 puts it
+    /// on a layer's `+4`, and 0x4D1BD0 reads these from it at once (slots 0x84…0x94); the widgets
+    /// are built only at the swap (slot 0x74, 0x4E0920 → 0x4E0840 → 0x5284A0).
+    pub fn screen_attrs(paths: &GamePaths, name: &str) -> Option<nfs_formats::lay::Element> {
+        let text = Self::layout_text(paths, name).ok()?;
+        Layout::parse(&text).screen().cloned()
+    }
+
     fn load_one(r: &mut Renderer, paths: &GamePaths, name: &str, controls: Arc<ControlLibrary>, fe_strings: Arc<Strings>) -> anyhow::Result<Self> {
+        let text = Self::layout_text(paths, name)?;
+        let layout = Layout::parse(&text);
+        Self::build_one(r, paths, name, layout, controls, fe_strings)
+    }
+
+    /// The text of the layout file `name` as the loader reads it (0x4E1200), with the port's own
+    /// additions spliced in when they are enabled.
+    fn layout_text(paths: &GamePaths, name: &str) -> anyhow::Result<String> {
         let dir = paths.fe_data().join("Layouts");
         // 0x4E1281…0x4E12EF: the loader searches the name for `.lay` and appends it only when it
         // is not already there. Both spellings ship — `filename=audio` and `filename=gearratio.lay`.
         let file = if name.to_ascii_lowercase().contains(".lay") { name.to_string() } else { format!("{name}.lay") };
-        let path = GamePaths::find_file(&dir, &file).ok_or_else(|| anyhow::anyhow!("no layout {file} in {}", dir.display()))?;
+        // ENHANCEMENT framework (`crate::enhanced`): the port-own «Улучшения»
+        // panel is read from the second directory, and the graphics tab gets its third sub-tab.
+        // Both only when the front-end additions exist in this run (`enhanced::enabled`); without
+        // them this is the original's loader, unchanged.
+        let own = crate::enhanced::enabled().then(|| crate::enhanced::is_screen(name)).unwrap_or(false);
+        let path = if own {
+            let rd = crate::enhanced::layouts_dir(paths).ok_or_else(|| anyhow::anyhow!("no enhanced/layouts directory"))?;
+            // every page of the screen is the one file
+            let own_file = format!("{}.lay", crate::enhanced::SCREEN);
+            GamePaths::find_file(&rd, &own_file).ok_or_else(|| anyhow::anyhow!("no layout {own_file} in {}", rd.display()))?
+        } else {
+            GamePaths::find_file(&dir, &file).ok_or_else(|| anyhow::anyhow!("no layout {file} in {}", dir.display()))?
+        };
         let bytes = nfs_platform::fs::read(&path)?;
-        let text: String = bytes.iter().map(|&b| nfs_formats::locale::cp1252(b)).collect();
-        let layout = Layout::parse(&text);
+        let mut text: String = bytes.iter().map(|&b| nfs_formats::locale::cp1252(b)).collect();
+        if crate::enhanced::enabled() {
+            if own {
+                text = crate::enhanced::with_rows(&text, &crate::enhanced::generated_rows(crate::enhanced::page_of(name).unwrap_or(0)));
+            } else if let Some(entry) = crate::enhanced::splice_file(name).and_then(|f| crate::enhanced::layouts_dir(paths).and_then(|d| nfs_platform::fs::read_to_string(d.join(f)).ok())) {
+                // the third graphics sub-tab: its button into `GraphicsTabs.lay`, its panel into `graphics.lay`
+                text.push('\n');
+                text.push_str(&entry);
+            }
+        }
+        Ok(text)
+    }
 
+    fn build_one(r: &mut Renderer, paths: &GamePaths, name: &str, layout: Layout, controls: Arc<ControlLibrary>, fe_strings: Arc<Strings>) -> anyhow::Result<Self> {
         let white = r.upload_texture(&TextureData::single(1, 1, vec![255, 255, 255, 255]));
         let art = paths.fe_data().join("Art");
         let mut wanted = Self::wanted_art(&layout, &controls);
@@ -1254,7 +1428,7 @@ impl LayoutScreen {
         tracing::info!(name, elements = layout.elements.len(), art = shapes.len(), fonts = fonts.len(), skipped = unrendered.len(), "layout loaded");
         let classes: Vec<WidgetClass> = layout.elements.iter().map(|e| WidgetClass::from_class(&e.class)).collect();
         let hoverable: Vec<bool> = layout.elements.iter().map(|e| controls.get(&e.class).is_some_and(|c| c.has_state("hover"))).collect();
-        let screen = Self { layout, background: None, shapes, fonts, white, cursor_ms: 0, cursor_shape_at: std::cell::Cell::new((usize::MAX, 0)), cursor_btn_at: std::cell::Cell::new((false, 0)), cursor_btn: false, car_spin: 0.0, car_parts: HashMap::new(), car_roof: Default::default(), covered: false, combo_hover: std::cell::Cell::new(None), overlay_mask: std::cell::Cell::new(None), unrendered, logos: HashMap::new(), checks: HashMap::new(), knobs: HashMap::new(), closed: std::collections::HashSet::new(), groups: HashMap::new(), bars: HashMap::new(), lists: HashMap::new(), swatches: HashMap::new(), car_views: HashMap::new(), track_maps: HashMap::new(), movies: HashMap::new(), ko_strip: HashMap::new(), badges: HashMap::new(),
+        let screen = Self { layout, background: None, shapes, fonts, white, cursor_ms: 0, cursor_shape_at: std::cell::Cell::new((usize::MAX, 0)), cursor_held: std::cell::Cell::new(false), cursor_btn_at: std::cell::Cell::new((false, 0)), cursor_btn: false, car_spin: 0.0, car_parts: HashMap::new(), car_roof: Default::default(), covered: false, combo_hover: std::cell::Cell::new(None), overlay_mask: std::cell::Cell::new(None), unrendered, logos: HashMap::new(), checks: HashMap::new(), knobs: HashMap::new(), closed: std::collections::HashSet::new(), groups: HashMap::new(), bars: HashMap::new(), lists: HashMap::new(), swatches: HashMap::new(), car_views: HashMap::new(), track_maps: HashMap::new(), movies: HashMap::new(), ko_strip: HashMap::new(), badges: HashMap::new(),
             // `NFS_FE_CLOCK` preloads the screen clock in milliseconds, so a still can be taken
             // part way through an animation the front end would otherwise only show in motion
             clock_ms: crate::config::cfg().nfs_fe_clock.as_str().and_then(|v| v.parse().ok()).unwrap_or(0), glint, colb, arcs, parts_glyphs,
@@ -1281,6 +1455,7 @@ impl LayoutScreen {
             }),
             denied: false,
             narrow_hit: false,
+            pad_mark: false,
             pointer: None,
             pressed: false,
             capture: None,
@@ -1293,6 +1468,7 @@ impl LayoutScreen {
             deadzone: Vec::new(),
             dz_grab: None,
             dz_hover: None,
+            dz_pad_max: false,
             camera_current: 0,
             camera_list: [0, 1, 2, 3],
             hud_preview: (Vec::new(), 1.0, 1.0),
@@ -2385,6 +2561,18 @@ impl LayoutScreen {
         self.car_parts.get(&index).map(|p| p.doors()).unwrap_or((0.0, 0.0))
     }
 
+    /// **TEST GLUE** (`NFS_FE_ANIM_LOG`, `app/frame.rs`): the next chunk of each movie on the screen and its
+    /// background, and the cursor's animation clock, for the per-frame phase log.
+    pub fn anim_probe(&self) -> (Vec<usize>, u32) {
+        let mut movies: Vec<(usize, usize)> = self.movies.iter().map(|(k, m)| (*k, m.next_chunk())).collect();
+        movies.sort_unstable();
+        let mut out: Vec<usize> = movies.into_iter().map(|(_, n)| n).collect();
+        if let Some(b) = self.background.as_ref() {
+            out.extend(b.anim_probe().0);
+        }
+        (out, self.cursor_ms)
+    }
+
     /// `TIMER_getTicks()` (0x53C2E0) — the 128 Hz count — from the screen's clock.
     pub fn ticks(&self) -> u32 {
         (self.clock_ms as u64 * 128 / 1000) as u32
@@ -2444,12 +2632,47 @@ impl LayoutScreen {
 
     /// The cursor itself, drawn over everything. Nothing else in the screen may come after it.
     fn cursor_sprite(&self, out: &mut Vec<Sprite>, aspect: f32, hovered: Option<usize>) {
+        if self.cursor_held.get() {
+            return;
+        }
+        self.pointer_sprite(out, aspect, self.cursor_shape(hovered));
+    }
+
+    /// The front end draws **one** pointer a frame: the widgets of every screen drawn ask for a shape (0x4E1E50 keeps the
+    /// highest request of the frame; 0x4C0990 asks per zone of the car) and 0x4E1C90 draws it at 0x4D32EF, the last thing
+    /// of the frame 0x4D2F30 — after every layer, the bottom bar (0x4D3166), the dialogs (0x512310 at 0x4D32B9) and the
+    /// room's slot 0xA8 (0x4D32CA). While held, this screen leaves its pointer to that one draw (otherwise the
+    /// unhovered bottom bar draws its arrow over the garage car's glove and the quit dialog covers the pointer).
+    /// Held too: every panel the screen embeds (`embedded` draws a panel's whole list, its pointer included) and the
+    /// background screen.
+    pub fn hold_cursor(&self, on: bool) {
+        self.cursor_held.set(on);
+        for g in self.groups.values() {
+            g.hold_cursor(on);
+        }
+        if let Some(b) = self.background.as_ref() {
+            b.hold_cursor(on);
+        }
+    }
+
+    /// This screen's request for the frame's pointer shape (0x4E1E50), with those of the open panels it embeds (their
+    /// widgets ask too), `None` for a background screen.
+    pub fn cursor_request(&self) -> Option<usize> {
+        if self.cursor_ms == u32::MAX {
+            return None;
+        }
+        let own = if self.end_of_era.is_some() { self.cursor_shape(None) } else { self.cursor_shape(self.hovered()) };
+        let panels = self.groups.iter().filter(|(k, _)| !self.closed.contains(k)).filter_map(|(_, g)| g.cursor_request());
+        Some(panels.fold(own, usize::max))
+    }
+
+    /// The pointer in `shape` at this screen's pointer position — 0x4E1C90.
+    pub fn pointer_sprite(&self, out: &mut Vec<Sprite>, aspect: f32, shape: usize) {
         // `u32::MAX` marks a screen that is somebody's background; only the screen in front draws
         if self.cursor_ms == u32::MAX {
             return;
         }
         let Some((cx, cy)) = self.pointer.unwrap_or(self.cursor) else { return };
-        let shape = self.cursor_shape(hovered);
         let Some(&(first, last)) = CURSOR_SHAPES.get(shape) else { return };
         // the two stamps of 0x4E1C90, restamped here because this is the only place that knows
         // which shape won the frame's request and what the button is doing
@@ -2787,9 +3010,7 @@ impl LayoutScreen {
     /// Map a design-space rectangle into sprite coordinates, letterboxing the 4:3 design inside a
     /// window of aspect `aspect`.
     fn place(&self, aspect: f32, x: f32, y: f32, w: f32, h: f32) -> ([f32; 2], [f32; 2]) {
-        let design_aspect = DESIGN.0 / DESIGN.1;
-        let (fw, x0) = if aspect > design_aspect { (design_aspect / aspect, (1.0 - design_aspect / aspect) * 0.5) } else { (1.0, 0.0) };
-        ([x0 + x / DESIGN.0 * fw, y / DESIGN.1], [w / DESIGN.1, h / DESIGN.1])
+        design_place(aspect, x, y, w, h)
     }
 
     fn quad(&self, aspect: f32, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Sprite {
@@ -2825,8 +3046,7 @@ impl LayoutScreen {
     /// This port used to step the quad into a grid of flat cells (up to 8 × 8), since its sprites had
     /// one colour a quad; the renderer's per-corner triangles make that unnecessary.
     fn gouraud(&self, out: &mut Vec<Sprite>, aspect: f32, p: [[f32; 2]; 4], c: [[f32; 4]; 4]) {
-        let design_aspect = DESIGN.0 / DESIGN.1;
-        let (fw, x0) = if aspect > design_aspect { (design_aspect / aspect, (1.0 - design_aspect / aspect) * 0.5) } else { (1.0, 0.0) };
+        let (fw, x0) = design_pillarbox(aspect);
         let at = |k: usize| [x0 + p[k][0] / DESIGN.0 * fw, p[k][1] / DESIGN.1];
         let tri = |a: usize, b: usize, d: usize| Sprite {
             texture: self.white,
@@ -3008,7 +3228,18 @@ impl LayoutScreen {
     /// Within a block the machine is `NFS5.AnimatingPicture`'s, and a `totalticks` of 0 is forced
     /// to **1** at 0x4C97DF, which with `start == end` is simply a still frame — which is what
     /// three of the four are at rest.
-    fn bar_button_frame(&self, e: &nfs_formats::lay::Element, hot: bool, down: bool) -> Option<usize> {
+    ///
+    /// **A disabled button does not run the machine.** The tick asks 0x4C7E40 (the disabled
+    /// bit, or the covered screen) at 0x4C9997 before anything else; when it holds,
+    /// 0x4C99A0…0x4C99AD hands the picture part (`[+0x17C]`) the plain block's **start**
+    /// (`[+0x18C]`, `data.startframe`) through 0x5271F0 and returns — a still of the first
+    /// frame. That is `racebutton.fsh` entry 0, the dim RACE of every screen whose
+    /// `canplaygame` disables it (the main menu, the garage); the port used to run the 0…29
+    /// pulse there (`RE/notes/REFERENCE-2026-11-17-ISS4.md`, "Other differences" 2).
+    fn bar_button_frame(&self, e: &nfs_formats::lay::Element, disabled: bool, hot: bool, down: bool) -> Option<usize> {
+        if disabled {
+            return Some(e.int("startframe").unwrap_or(0).max(0) as usize);
+        }
         let sep = self.attr_num(e, "seperatehovermousedown").unwrap_or(0.0) != 0.0;
         let p = match (hot, down && sep) {
             (_, true) => "hovermousedown",
@@ -3087,6 +3318,14 @@ impl LayoutScreen {
         if crate::config::cfg().nfs_fe_cursor.as_str().is_some() { self.clock_ms } else { self.hover_ms }
     }
 
+    /// The `callback=` of the widget at the flattened index (a panel's included), if it names one.
+    pub fn callback_at(&self, index: usize) -> Option<String> {
+        if let Some((k, j)) = self.route(index) {
+            return self.groups.get(&k)?.callback_at(j);
+        }
+        self.layout.elements.get(index)?.get("callback").filter(|c| !c.is_empty()).map(str::to_string)
+    }
+
     /// The class of the widget at the flattened index, following a group the same way the hit
     /// tests do.
     pub fn class_of(&self, index: usize) -> Option<String> {
@@ -3129,6 +3368,20 @@ impl LayoutScreen {
         }
         let e = self.layout.elements.get(index)?;
         (e.class == "NFS5.CAMERAPICTURE").then(|| self.attr_num(e, "picturenum").unwrap_or(0.0) as i32)
+    }
+
+    /// PORT-DEVIATION D64 (pad button icons): the design rectangle `(x, y, w, h)` of the named widget's hit
+    /// box — a bar button's icon and caption — when it is on show and enabled (not hidden, not disabled),
+    /// else `None`. Where the pad's icon goes beside it.
+    pub fn live_widget_rect(&self, name: &str) -> Option<(f32, f32, f32, f32)> {
+        let (i, _) = *self.widgets_named(&[name]).first()?;
+        let e = self.layout.elements.get(i)?;
+        if self.state_is_hidden(e) || self.hidden_flags.contains(&i) || self.widget_disabled(i) {
+            return None;
+        }
+        let (x, y) = self.position_of(e);
+        let (w, h) = self.box_hit(e);
+        (w >= 1.0 && h >= 1.0).then_some((x, y, w, h))
     }
 
     /// The flattened indices of the widgets whose `.lay` `name` is one of `names`, with the
@@ -3267,6 +3520,21 @@ impl LayoutScreen {
         let e = &self.layout.elements[index];
         let (x, y) = self.position_of(e);
         let (w, h) = e.pair("size")?;
+        let (knob_w, knob_h) = self
+            .shape_parts_at(e, "normal", None)
+            .into_iter()
+            .find_map(|(_, _, file, i, _)| self.shapes.get(&(file, i)).map(|&(_, dw, dh)| (dw, dh)))?;
+        Some(ChronicleSliderGeom { index, x, y, w, h, knob_w, knob_h })
+    }
+
+    /// The geometry of one `NFS5.CarSettingSlider` (element `index`): the scrollbar helper its
+    /// wrapper forwards slots 5 / 7 / 8 / 9 to (0x4D06C0 / 0x4D0710 / 0x4D0730 / 0x4D06E0 → the
+    /// helper's slots 0x14 / 0x1C / 0x20 / 0x24) is the chronicle slider's, so the track is the
+    /// `width` x `height` the `.lay` gives and the knob is the template's knob art.
+    pub fn car_setting_slider_geom(&self, index: usize) -> Option<ChronicleSliderGeom> {
+        let e = self.layout.elements.get(index).filter(|e| e.class == "NFS5.CarSettingSlider")?;
+        let (x, y) = self.position_of(e);
+        let (w, h) = (e.int("width")? as f32, e.int("height")? as f32);
         let (knob_w, knob_h) = self
             .shape_parts_at(e, "normal", None)
             .into_iter()
@@ -3472,6 +3740,14 @@ impl LayoutScreen {
         }
         self.pointer = None;
         self.place_cursor(at);
+    }
+
+    /// PORT-DEVIATION D54: whether the pointer is the pad's virtual one (`FeState::pad_target`).
+    pub fn set_pad_mark(&mut self, on: bool) {
+        self.pad_mark = on;
+        for g in self.groups.values_mut() {
+            g.set_pad_mark(on);
+        }
     }
 
     /// Move only the cursor sprite: the widgets keep the pointer they last saw. What the front end
@@ -3808,7 +4084,7 @@ impl LayoutScreen {
             // (RE/notes/REFERENCE-2026-10-18-srv-hit.md: measured on the original, GameSetup, GameCtrl,
             // Options). `nosize` is the widget's own `.lay` key, else the template default.
             //
-            // **Settled 2026-10-22 (was an APPROXIMATION).** A widget whose state draws no part at all
+            // **Settled 2026-10-22 (was an approximation).** A widget whose state draws no part at all
             // needs no skip of its own: an autosizing one has the empty union as its box (0x5253C0),
             // which 0x525A90 fails, and a fixed-size one (`autosize = 0`) keeps its `size.value` in
             // the original — the only state that zeroes the box regardless of size is `hidden`

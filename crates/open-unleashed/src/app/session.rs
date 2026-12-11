@@ -3,7 +3,7 @@
 use crate::*;
 
 impl App {
-    pub(crate) fn resume_inner(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn resume_inner(&mut self, event_loop: &LoopCtl) {
         let scripted = NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed);
         let played = self.intro_done.is_some();
         let ready = self.intro_done.take();
@@ -22,13 +22,16 @@ impl App {
                     .with_inner_size({
                         // **TEST GLUE**: `NFS_SHOT_SIZE` also shapes the window (its aspect is the still's)
                         let (w, h, _) = shot_geometry();
-                        winit::dpi::LogicalSize::new(w, h)
+                        nfs_window::dpi::LogicalSize::new(w, h)
                     })
+                    // PORT-DEVIATION D67: borderless desktop full screen at start unless the player left it (`display.json`); a
+                    // scripted run never (`app/fullscreen.rs`); a played start is watched for its first seconds (`start_watch_step`)
+                    .with_fullscreen(super::fullscreen::start_fullscreen())
                     // a scripted run's window is never made the key window (see `main`)...
                     .with_active(!scripted)
                     // **PLATFORM GLUE** (not in the original): `NFS_DEMO=1` keeps the window above the others without taking the
                     // focus, so a demo recording of it is never covered (macOS does not draw a covered window)
-                    .with_window_level(if nfs_game::config::cfg().nfs_demo.is_set() { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal })
+                    .with_window_level(if nfs_game::config::cfg().nfs_demo.is_set() { nfs_window::window::WindowLevel::AlwaysOnTop } else { nfs_window::window::WindowLevel::Normal })
                     // ...and, tooling only (not a game rule): never shown on screen at all. The
                     // window still exists and keeps its real 1280x800 inner size (the goldens
                     // depend on that resolution), so `Renderer::new` still creates a real Metal
@@ -40,10 +43,39 @@ impl App {
                     // `--record`'s CSV comes from simulation state, not pixels. So hiding the
                     // window changes nothing any golden or CSV can see; it only stops a scripted
                     // run's window from popping up in front of the user (a report of
-                    // 2026-09-29: the `NFS_PLAY_INTRO=1` walk left one up ~10s).
-                    .with_visible(!scripted);
+                    // 2026-09-29: the `NFS_PLAY_INTRO=1` walk left one up ~10s). `NFS_DEMO=1` shows it (above the others, still not
+                    // made key): a recording, or the race panel's frames shown (a hidden window presents nothing: the surface is occluded)
+                    .with_visible(!scripted || nfs_game::config::cfg().nfs_demo.is_set());
                 let window = Arc::new(event_loop.create_window(attrs).expect("window"));
-                let renderer = Renderer::new(window.clone()).expect("renderer");
+                self.fullscreen_start_pending = !scripted && super::fullscreen::start_fullscreen();
+                let mut renderer = Renderer::new(window.clone()).expect("renderer");
+                // ENH-LITE: no stored choice and no `NFS_ENH` = the first run: a weak GPU (integrated, not
+                // Apple Silicon; or software) gets the light preset, any other the full defaults. Logged once;
+                // nothing is written (the file appears at the first change in the panel), so it is the same
+                // choice every start until the player picks one.
+                // ENH-OPTIN (the enhancements are tried on little hardware so far: the player turns them on knowingly): that set is the
+                // player's to come back to, and the first run shows the original's look (the ENH-VIEW view): the `0` key or the
+                // panel's «графика» row turns the set on, and from then on `enhancements.json` keeps the choice.
+                if nfs_game::enhanced::auto_pending() && self.enh_mode == nfs_game::enhanced::Mode::Normal {
+                    let (set, class) = nfs_game::enhanced::auto_set(renderer.gpu_class());
+                    tracing::info!(gpu_class = ?class, enhancements = %set.describe(), "first run: enhancement set chosen by the GPU class, shown off until the player turns it on");
+                    // ENH-AUTO: that set stands in until the first race's load has measured this machine (`enh_auto.rs`)
+                    self.enh_auto_pending = !crate::guard::safe();
+                    if set.any_on() && !crate::guard::safe() {
+                        self.enh_stash = Some(set);
+                        self.enh = nfs_renderer::Enhancements::ORIGINAL;
+                    } else {
+                        self.enh = set;
+                    }
+                }
+                renderer.set_enhancements(self.enh);
+                // PERF (PERF-D): a scripted run's frames (a still, an autotest) wait for the pipeline sets their lights want; a live
+                // frame draws a stand-in with the same picture until they are built
+                if self.glue.screenshot.is_some() || self.glue.scripted {
+                    renderer.set_exact_pipelines(true);
+                }
+                // ENHANCEMENT ENH-UPSCALER: the options panel is generated from this set
+                nfs_game::enhanced::set_panel_state(self.enh_stash.unwrap_or(self.enh));
                 (window, renderer)
                 }
             }
@@ -54,10 +86,7 @@ impl App {
         {
             let size = crate::web::surface_size(window.inner_size());
             renderer.resize(size.width, size.height);
-            // Every intro/menu/race frame already requests its next redraw. Browser
-            // redraws use requestAnimationFrame; a parallel Poll loop only adds tasks
-            // between frames and competes with audio, input and presentation.
-            event_loop.set_control_flow(ControlFlow::Wait);
+
         }
         // **The start-up movies**, 0x4DD600 (main 0x4B6C42, once, on the first entry to the front
         // end): `NOINTROMOVIES` `[0x65743C]` — `fe.txt`'s `nointromovies`, 0 in the shipped file —
@@ -86,7 +115,9 @@ impl App {
             // movies played on the library's defaults and the front end's first sound configured
             // it — AUDIO-START.)*
             self.apply_audio_quality();
-            self.intro =Some(intro_run::IntroRun::new(window, renderer, &self.paths));
+            let mut intro = intro_run::IntroRun::new(window, renderer, &self.paths);
+            intro.hold = self.fullscreen_start_pending.then(nfs_platform::time::Instant::now);
+            self.intro = Some(intro);
             return;
         }
         if let Some(m) = self.fe.menu.as_mut() {
@@ -160,12 +191,13 @@ impl App {
                             self.fe.nav.open("selectname", 1, true);
                         }
                         // the same as `open_layout`: the device list before the first draw
-                        let (pads, dz) = (self.fe_pads(), Self::fe_deadzone());
+                        let pads = self.fe_pads();
+                        if let Some(dz) = Self::fe_deadzone() {
+                            self.fe.deadzone[0] = dz;
+                        }
                         if let Some(l) = self.fe.layout_preview.as_mut() {
                             l.set_pads(pads, self.fe.pads_sel);
-                            if let Some(dz) = dz {
-                                l.set_deadzone_values(0, dz);
-                            }
+                            l.set_deadzone_all(self.fe.deadzone.clone());
                         }
                     }
                     Err(e) => tracing::error!(error = %e, name, "layout unavailable"),
@@ -176,10 +208,12 @@ impl App {
             nfs_game::camera::set_mode(w, h);
             self.renderer = Some(renderer);
             self.window = Some(window);
-            // a profile applied before the window existed keeps its `Graphics.Resolutions` row
+            // `Graphics.Resolutions`' stored pick, committed before any race as the `.sav` load leaves it (D11, `display.json`)
+            #[cfg(not(target_arch = "wasm32"))]
+            self.restore_race_mode();
             self.apply_saved_resolution();
-            self.last_frame = Instant::now();
-            self.fps_timer = Instant::now();
+            self.pace.last_frame = Instant::now();
+            self.pace.fps_timer = Instant::now();
             // `--layout serverlist` and friends start straight on a network screen, which needs a
             // browsing socket just as `open_layout` gives one
             if let Some(name) = self.fe.layout_name.as_deref()
@@ -219,6 +253,8 @@ impl App {
             let list_swapped = self.fe_apply_music();
             // and 0x4D6130 → 0x4D81C0 (0x4D5210): the bottom bar's buttons
             self.bind_bottom_bar();
+            // the entry's last step before its loop: 0x4D5273 + 0x4D5289 (`fe_music_restart`)
+            self.fe_music_restart();
             // the first screen was constructed like any other (0x4E0F90): its callback list's
             // constructor (`fe_screen_built`, §4.169.2)
             if self.fe.layout_preview.is_some()
@@ -261,6 +297,8 @@ impl App {
             if self.fe.layout_preview.is_some()
                 && let Some(t) = nfs_game::config::cfg().nfs_fe_playgame.as_str().and_then(|v| v.trim().parse::<u8>().ok())
             {
+                // the keys' last screen in place first (FE-OUTTRANS)
+                self.fe_settle_outs();
                 self.fe.game_type = t;
                 let started = if t == game_type::TOURNAMENT && self.career.is_some() {
                     self.start_tournament_from_layout(event_loop)
@@ -276,7 +314,7 @@ impl App {
                     tracing::info!(dialog = id, "front end: PLAYGAME refused");
                 }
                 // a scripted run has nobody to answer it
-                if self.autotest.is_some() {
+                if self.glue.autotest.is_some() {
                     event_loop.exit();
                     return;
                 }
@@ -293,8 +331,8 @@ impl App {
                     tracing::info!(class = c, source = src, "unbound widget source");
                 }
             }
-            if self.layout_sweep {
-                self.layout_sweep = false;
+            if self.glue.layout_sweep {
+                self.glue.layout_sweep = false;
                 self.run_layout_sweep();
                 event_loop.exit();
                 return;
@@ -302,13 +340,15 @@ impl App {
             // (tooling: `NFS_SHOT_IN_RACE=1` leaves the still for the race that follows, so a
             // network joiner — which the host's `0xB3` starts — can be photographed in its race)
             if !nfs_game::config::cfg().nfs_shot_in_race.is_set()
-                && let Some(path) = self.screenshot.take()
+                && let Some(path) = self.glue.screenshot.take()
             {
                 // a screen fades in over half a second (`RE/notes/controls.md` §6), so a shot taken
                 // on the first frame catches every faded widget at alpha 0 and looks empty. Let the
                 // transition finish first.
                 // the frames run, for the room object's own transition (`fe_room_tick`), which
                 // runs alongside the screen's
+                // a screen the start-up keys sent out gives way first (FE-OUTTRANS)
+                self.fe_settle_outs();
                 let mut ran = 0;
                 let mut tab_clicked = false;
                 if let (Some(l), Some(r)) = (self.fe.layout_preview.as_mut(), self.renderer.as_mut()) {
@@ -373,6 +413,19 @@ impl App {
                 if tab_clicked {
                     self.bind_screen_widgets();
                 }
+                // **TEST GLUE** (PORT-DEVIATION D47, not the original's): `NFS_DISPLAY_LIVE=<token>:<delta>[,…]` steps display options
+                // (`E1:1` MSAA, `E3:-1` render scale) as a click on their rows of the enhancements panel would (`enh_step`: renderer,
+                // `enhancements.json`, the combos' text), so a scripted run can check the live path without a pointer; the token `enh`
+                // is the enhancements' key (`0`, `App::enh_key`)
+                if let Some(v) = nfs_game::config::cfg().nfs_display_live.as_str().filter(|v| !v.is_empty()) {
+                    for part in v.split(',') {
+                        if part.trim().eq_ignore_ascii_case("enh") {
+                            self.enh_toggle_all();
+                        } else if let Some((tok, d)) = part.split_once(':').and_then(|(t, d)| Some((t.trim(), d.trim().parse::<i32>().ok()?))) {
+                            self.enh_step(&format!("{}{tok}", nfs_game::enhanced::ACCESSOR_PREFIX), d);
+                        }
+                    }
+                }
                 // diagnostic (tooling): `NFS_FE_CLICKS=x,y;x,y;…` presses and releases the left
                 // button at each design point in turn, through the same handler a real click takes
                 // (`fe_left_button`), letting the screen run four frames after each. A token of the
@@ -407,6 +460,7 @@ impl App {
                                 if let Some(l) = self.fe.layout_preview.as_mut() {
                                     l.script_cursor(Some((x, y)));
                                     l.picture_drag_to(x, y);
+                                    l.deadzone_drag(x, y);
                                 }
                                 self.fe_apply_combo_drag();
                             }
@@ -428,17 +482,19 @@ impl App {
                 // and a room that is still changing — the last screen's going out, then this one's
                 // coming in (`fe_room_tick`) — is let settle too, the screen's clock running with it
                 let settle = nfs_game::config::cfg().nfs_fe_frames.as_str().is_none() && nfs_game::config::cfg().nfs_fe_tab.as_str().is_none();
+                // a click above that sent a screen out: the swap and the next screen's in
+                if settle && self.fe.nav.any_going() {
+                    self.fe_settle_outs();
+                    for _ in 0..60 {
+                        self.fe_layers_tick(16);
+                    }
+                }
                 for _ in 0..240 {
                     if !settle || self.fe.room_obj.is_none_or(|(_, t)| matches!(t, nfs_game::layout::Transition::Idle)) {
                         break;
                     }
                     self.fe_room_tick(16);
-                    for (_, u) in self.fe.layout_under.iter_mut() {
-                        u.advance_transition(16);
-                    }
-                    if let Some(l) = self.fe.layout_preview.as_mut() {
-                        l.advance_transition(16);
-                    }
+                    self.fe_layers_tick(16);
                 }
                 // a network screen is taken on its first frame, before any `'d'` has had time to
                 // come back, so give the probe half a second — otherwise the shot shows an empty
@@ -466,6 +522,11 @@ impl App {
                 self.rebuild_scene();
                 let scene = self.scene.clone();
                 self.sync_gamma();
+                // **TEST GLUE** `--perf-bench <frames>`: the front end's frame timed too, before the still (the race's in `take_screenshot`)
+                let bench = crate::app::glue::scripted::PERF_BENCH.load(std::sync::atomic::Ordering::Relaxed);
+                if bench > 0 {
+                    self.run_perf_bench(bench);
+                }
                 let rgba = self
                     .renderer
                     .as_mut()
@@ -477,7 +538,7 @@ impl App {
             }
             return;
         }
-        self.start_race(renderer, window, event_loop);
+        self.start_race(renderer, Some(window), event_loop);
     }
 
     /// "race again" — command 3 at 0x415721: the race audio is reset (0x4AB360), the simulation is
@@ -495,9 +556,9 @@ impl App {
     /// back to: `NFS_SESSION_FE_KEYS_<k>` (`k` the next race's number, as `NFS_HUD_KEYS_<k>`) runs
     /// its `NFS_FE_KEYS` tokens there — a player's way through the menus, ending in `playgame`
     /// (the bottom bar's button); without it `PLAYGAME` is pressed again for the same game type.
-    pub(crate) fn session_next_from_fe(&mut self, game_type: u8, event_loop: &ActiveEventLoop) {
-        let k = self.scripted_hud.race_no + 1;
-        if let Ok(spec) = std::env::var(format!("NFS_SESSION_FE_KEYS_{k}")) {
+    pub(crate) fn session_next_from_fe(&mut self, game_type: u8, event_loop: &LoopCtl) {
+        let k = self.hud_state.scripted_hud.race_no + 1;
+        if let Some(spec) = nfs_game::config::env_indexed("NFS_SESSION_FE_KEYS_", k) {
             for t in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 self.fe_scripted_key(t, event_loop);
             }
@@ -507,8 +568,8 @@ impl App {
         self.start_from_layout(event_loop);
     }
 
-    pub(crate) fn session_step(&mut self, event_loop: &ActiveEventLoop, secs: f32) -> bool {
-        if self.session_races <= 1 {
+    pub(crate) fn session_step(&mut self, event_loop: &LoopCtl, secs: f32) -> bool {
+        if self.glue.session_races <= 1 {
             return false;
         }
         // the script's own keys are let go, as a player's would be between the runs
@@ -517,16 +578,16 @@ impl App {
         let recorded = self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Recording | nfs_game::replay::Mode::Full));
         if !self.session_replayed && recorded {
             self.session_replayed = true;
-            tracing::info!(left = self.session_races, "session: the automatic replay");
-            self.autotest = Some(secs);
+            tracing::info!(left = self.glue.session_races, "session: the automatic replay");
+            self.glue.autotest = Some(secs);
             self.replay_again(event_loop, true);
             return true;
         }
         self.session_replayed = false;
-        self.session_races -= 1;
-        tracing::info!(left = self.session_races, "session: leave, next race");
+        self.glue.session_races -= 1;
+        tracing::info!(left = self.glue.session_races, "session: leave, next race");
         self.rearm_hud_keys();
-        self.autotest = Some(secs);
+        self.glue.autotest = Some(secs);
         if self.fe.menu_template.is_some() {
             let game_type = self.fe.race_game_type.unwrap_or(self.fe.game_type);
             self.end_finished_race();
@@ -538,7 +599,7 @@ impl App {
             self.sim_shutdown();
             let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else { return true };
             self.tick = 0;
-            self.start_race(renderer, window, event_loop);
+            self.start_race(renderer, Some(window), event_loop);
         }
         true
     }

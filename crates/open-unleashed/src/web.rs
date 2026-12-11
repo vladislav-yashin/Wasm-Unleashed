@@ -1,7 +1,6 @@
 //! Browser lifecycle; the shell prepares startup resources before WASM and deferred assets before decoding.
 use crate::*;
 use std::cell::{Cell, RefCell};
-use winit::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
 thread_local! {
     static STARTING: Cell<bool> = const { Cell::new(false) };
     static READY: RefCell<Option<(Arc<Window>, Renderer)>> = const { RefCell::new(None) };
@@ -20,9 +19,9 @@ pub fn start() {
 }
 pub fn renderer_ready() -> bool { READY.with(|r| r.borrow().is_some()) }
 pub fn take_renderer() -> Option<(Arc<Window>, Renderer)> { READY.with(|r| r.borrow_mut().take()) }
-pub fn begin_renderer(event_loop: &ActiveEventLoop) {
+pub fn begin_renderer(event_loop: &LoopCtl) {
     if STARTING.with(|s| s.replace(true)) { return; }
-    let attrs = Window::default_attributes().with_title(crate::brand::TITLE).with_append(true);
+    let attrs = Window::default_attributes().with_title(crate::brand::TITLE);
     let window = Arc::new(event_loop.create_window(attrs).expect("browser canvas"));
     if let Some(canvas) = window.canvas() { canvas.set_id("game"); }
     wasm_bindgen_futures::spawn_local(async move {
@@ -31,6 +30,7 @@ pub fn begin_renderer(event_loop: &ActiveEventLoop) {
                 // the shell's render scale (`#render-scale`), applied to the first surface too
                 let size = surface_size(window.inner_size());
                 renderer.resize(size.width, size.height);
+                window.request_redraw();
                 READY.with(|r| *r.borrow_mut() = Some((window, renderer)));
             }
             Err(error) => nfsFatal(&format!("Graphics initialization failed: {error:#}")),
@@ -198,10 +198,10 @@ pub fn resize(window: &Window) {
 extern "C" { fn nfsSmoke() -> bool; fn nfsSmokeDone(label: &str); }
 fn smoke() {
     struct Smoke;
-    impl winit::application::ApplicationHandler for Smoke {
-        fn window_event(&mut self, _: &ActiveEventLoop, _: winit::window::WindowId, _: winit::event::WindowEvent) {}
+    impl ApplicationHandler for Smoke {
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            let window = Arc::new(event_loop.create_window(Window::default_attributes().with_append(true)).expect("smoke canvas"));
+            let window = Arc::new(Window::create(event_loop, Window::default_attributes()).expect("smoke canvas"));
             wasm_bindgen_futures::spawn_local(async move {
                 match Renderer::new_async(window).await {
                     Ok(mut renderer) => {
@@ -217,8 +217,7 @@ fn smoke() {
             });
         }
     }
-    use winit::platform::web::EventLoopExtWebSys;
-    EventLoop::new().expect("smoke event loop").spawn_app(Smoke);
+    EventLoop::new(EventLoopOptions::default()).expect("smoke event loop").spawn_app(Smoke);
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function nfsReportState(mode,paused,speed,driving){globalThis.nfsUpdateControls?.(mode,paused,driving);document.documentElement.dataset.speed=String(speed);if(document.documentElement.dataset.gameMode!==mode)document.documentElement.dataset.gameMode=mode;document.documentElement.dataset.paused=String(paused)} export function nfsDownloadFrame(){document.querySelector('canvas').toBlob(blob=>{if(!blob){globalThis.nfsFatal?.('Photo export failed');return}const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='WasmUnleashed.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)})}")]

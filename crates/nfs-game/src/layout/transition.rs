@@ -63,14 +63,48 @@ impl LayoutScreen {
 
     /// Start it going out (state 3, 0x4E09C0).
     pub fn transition_out(&mut self) {
+        self.transition_out_screen(true);
+    }
+
+    /// Start it going out (slot 0x7C, 0x4E09C0: `[+0x124]` = 3 frames, `[+0x12C]` = 3) — sent
+    /// again, the clock starts over (its three frames write progress 0: 0x4E09EE, 0x4E0AAC). `background`:
+    /// whether the background it carries goes out with it. In the original the background is the
+    /// front end's own object `[fe+0xE4]`, which 0x4D1BD0 sends out only when the bottom layer's
+    /// next screen names another one (0x4D1BF7…0x4D1C44); the port keeps it per screen, so the
+    /// caller decides.
+    pub fn transition_out_screen(&mut self, background: bool) {
         self.transition = Transition::Out { frames: TRANS_DELAY_FRAMES, ms: 0 };
-        if let Some(b) = self.background.as_mut() {
+        if background && let Some(b) = self.background.as_mut() {
             b.transition_out();
         }
     }
 
+    /// The background this screen names (`data.screen`, its slot 0x84 0x4E0AD0) — the name
+    /// 0x4D1BD0 compares with the background object's (slot 0x64, `[+0x1FD]`).
+    pub fn background_id(&self) -> Option<&str> {
+        self.layout.screen().and_then(|s| s.get("screen"))
+    }
+
+    /// Hand the background over: the screen that replaces this one on the bottom layer names the
+    /// same, so the original keeps its one object `[fe+0xE4]` — not sent out, not made again,
+    /// its transition and its clocks running on (0x4D1BD0's compare, 0x4D2570 0x4D27A6).
+    pub fn take_background(&mut self) -> Option<Box<LayoutScreen>> {
+        self.background.take()
+    }
+
+    /// …and take it (see [`Self::take_background`]).
+    pub fn keep_background(&mut self, b: Box<LayoutScreen>) {
+        self.background = Some(b);
+    }
+
     pub fn transition(&self) -> Transition {
         self.transition
+    }
+
+    /// 0x4E0E10 after an out: `[+0x12C]` back to 0, the screen is down (state 0 is reached only
+    /// from state 3, 0x4E0AB4).
+    pub fn gone_out(&self) -> bool {
+        matches!(self.transition, Transition::Out { .. }) && self.transition.done()
     }
 
     /// Hand a top-level screen the **first layer's** screen transition, which its widgets fall
@@ -84,6 +118,16 @@ impl LayoutScreen {
     /// inherits in turn (0x4D6312 pushes 0).
     pub fn take_front_transition(&self, front: Transition) {
         self.inherited.set((matches!(front, Transition::Out { .. }), front.progress()));
+    }
+
+    /// The same for the background this screen carries — the original's `[fe+0xE4]`, whose
+    /// widgets fall back on the first layer's screen in the same way while the background itself
+    /// is up (0x4C8760 / 0x4C8840 → 0x4D63C0 / 0x4D6300). A background kept across a swap (same
+    /// name, never sent out) therefore still fades out and in with the bottom screen.
+    pub fn background_take_front_transition(&self, front: Transition) {
+        if let Some(b) = self.background.as_ref() {
+            b.take_front_transition(front);
+        }
     }
 
     /// Advance the transition clock by one frame; `true` once the screen has settled or gone.
@@ -149,6 +193,50 @@ impl LayoutScreen {
             }
             self.tick_strip(i, screen_out);
         }
+    }
+
+    /// PORT-DEVIATION D54 (the pad's tab shoulders, `RE/notes/controls.md` §4.169.5): finish a tab change that is under way at
+    /// once — every strip of this screen (and of the panels open on it) with a pending button. The old panel's out runs
+    /// to its end through its own clock (its three frames and the 64 ticks, nested panels going out with it, as
+    /// [`Self::tick_panels`] runs them frame by frame), the panel closes, and the strip's tick 0x4CFEB0
+    /// ([`Self::tick_strip`]) makes the pending button current and starts the new panel in — the very swap the frames
+    /// would have made at the end of the out, only now. The original has no such cut: it is the pad's alone, so a
+    /// quick second shoulder press turns the next tab instead of restarting the out of the old one (0x4CFF30 sends
+    /// the still selected button's panel out again). `true` when a change was finished.
+    pub fn finish_tab_change(&mut self) -> bool {
+        let mut done = false;
+        if let Some((k, _)) = self.pending_tab {
+            let mut keys: Vec<usize> = self.groups.keys().copied().collect();
+            keys.sort_unstable();
+            for i in keys {
+                let is_panel = self.layout.elements.get(i).is_some_and(|e| e.class == "NFS5.PANEL");
+                if !is_panel || self.closed.contains(&i) {
+                    continue;
+                }
+                let Some(g) = self.groups.get_mut(&i) else { continue };
+                if !matches!(g.transition, Transition::Out { .. }) {
+                    continue;
+                }
+                for _ in 0..=TRANS_DELAY_FRAMES {
+                    if g.transition.done() {
+                        break;
+                    }
+                    g.advance_transition(TRANS_MS);
+                }
+                if g.transition.done() {
+                    self.closed.insert(i);
+                }
+            }
+            self.tick_strip(k, matches!(self.transition, Transition::Out { .. }));
+            done = self.pending_tab.is_none();
+        }
+        let open: Vec<usize> = self.groups.keys().copied().filter(|i| !self.closed.contains(i)).collect();
+        for i in open {
+            if let Some(g) = self.groups.get_mut(&i) {
+                done |= g.finish_tab_change();
+            }
+        }
+        done
     }
 
     /// The panel of this screen a tab button names (0x4D01F0 resolves `data.panel` on the screen

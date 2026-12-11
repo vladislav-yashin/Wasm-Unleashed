@@ -30,7 +30,13 @@ impl App {
         {
             r.enable_render_thread();
         }
+        // PORT-DEVIATION D63: the race panel's frame statistics (nothing while it is closed)
+        self.panel_frame_mark();
         self.sync_save_side_state();
+        // ENHANCEMENT ENH-UPSCALER: the options panel's rebuild after a change of the set (before the screens are drawn)
+        self.enh_panel_refresh();
+        // ENHANCEMENT ENH-LIVETEX: the HD textures / refined meshes a live change of E41 / E42 asks for, a few ms of work per frame
+        self.enh_live_step(Some(25));
         // PORT-DEVIATION D46: the photo mode's free camera's move of this frame
         self.photo_step();
         // the front end's screens slide and fade in over half a second (`RE/notes/controls.md` §6)
@@ -39,9 +45,11 @@ impl App {
         let (dt_ms, carry) = fe_step_ms(self.frame_dt, self.fe_ms_carry);
         self.fe_ms_carry = carry;
         self.fe.ms += dt_ms as u64;
+        // the cars' real-time animation clocks take the same step (`update_damage_decals`)
+        self.anim_ms = dt_ms;
         self.fe_frame_tick(dt_ms);
         self.rebuild_scene();
-        self.update_damage_decals();
+        self.update_damage_decals(dt_ms);
         // the mip filter's promotion `[0x69DD1D]`: the race's 0x44ED10 sets it at `SPECIALFX` 3
         // only (0x44EDD1 clears, 0x44EF04 sets), the front end's 0x44F020 clears it (0x44F080)
         let fx_level = self.race.is_some().then(|| self.special_fx_level());
@@ -52,25 +60,68 @@ impl App {
             r.set_fakesort_mode(fakesort_mode);
         }
         self.render_mirror();
+        // ENHANCEMENT E8: the environment faces for this frame (`reflections.rs`), `scene.refl` = 0 otherwise
+        self.render_reflections();
         // the front end's idle redraw (`idle.rs`): the frame the window already shows is not
         // rendered or presented again
         let idle = self.fe_frame_unchanged();
         if nfs_game::config::cfg().nfs_fe_idle_verify.is_set() {
             self.fe_idle_verify(idle);
         }
+        // ENHANCEMENT E29: the camera that is drawn (the shaken one while a shake runs)
+        let render_cam = self.render_camera();
+        self.temporal_cut_check();
+        // **TEST GLUE** (PORT-DEVIATION D63) `NFS_OFFSCREEN_FRAMES=1`: the frame is drawn into an image of the window's size instead of the
+        // window's surface (a window that nothing shows - a scripted run's, a locked screen's - gives no drawable and the loop would draw nothing),
+        // so a windowed run times real frames; the image is read back, which adds to the frame time
+        let offscreen = nfs_game::config::cfg().nfs_offscreen_frames.is_set();
+        let anim_log = nfs_game::config::cfg().nfs_fe_anim_log.as_str().map(str::to_string);
+        let mut frame_px: Option<(u32, u32, Vec<u8>)> = None;
+        // **TEST GLUE** `NFS_WINDOW_SHOT`: this frame is the one to keep (see [`Self::window_shot_due`])
+        let window_shot = if idle { None } else { self.window_shot_due() };
         if !idle
             && let Some(r) = self.renderer.as_mut()
-            && let Err(e) = r.render(&self.scene, &self.camera)
         {
-            tracing::error!(error = %e, "render failed");
+            let drawn = if offscreen {
+                let (w, h) = r.size();
+                r.render_to_image(&self.scene, &render_cam, w, h).map(|px| {
+                    if anim_log.is_some() || window_shot.is_some() {
+                        frame_px = Some((w, h, px));
+                    }
+                })
+            } else {
+                r.render(&self.scene, &render_cam)
+            };
+            if let Err(e) = drawn {
+                tracing::error!(error = %e, "render failed");
+            }
+        }
+        if let Some((out, last)) = window_shot {
+            self.window_shot_write(&out, last, frame_px.take(), &render_cam);
+        }
+        // **TEST GLUE** `NFS_FE_ANIM_LOG=<dir>[:<ms>[:<every ms>]]`: this frame's animation phases, and the stills at wall-time marks
+        if let Some(spec) = anim_log.as_deref() {
+            self.fe_anim_log(spec, idle, frame_px);
         }
         // PORT-DEVIATION D46: a photo-mode still asked for this frame, taken from the scene just drawn
         self.photo_after_frame();
         self.mirror_sky_update();
         self.mirror_weather_step();
-        self.frames += 1;
-        if self.fps_timer.elapsed() >= Duration::from_secs(1) {
-            tracing::info!(fps = self.frames, tick = self.tick, "frame stats");
+        self.pace.frames += 1;
+        // TEST GLUE NFS_FRAME_STATS=1: this frame's time, for the mean / p99 / max below
+        if nfs_game::config::cfg().nfs_frame_stats.is_set() {
+            self.pace.frame_times.push(self.frame_dt * 1000.0);
+        }
+        if self.pace.fps_timer.elapsed() >= Duration::from_secs(1) {
+            tracing::info!(fps = self.pace.frames, tick = self.tick, "frame stats");
+            if !self.pace.frame_times.is_empty() {
+                let t = &mut self.pace.frame_times;
+                t.sort_by(|a, b| a.total_cmp(b));
+                let mean = t.iter().sum::<f32>() / t.len() as f32;
+                let p99 = t[((t.len() as f32 * 0.99) as usize).min(t.len() - 1)];
+                tracing::info!(frames = t.len(), mean_ms = mean, p99_ms = p99, max_ms = t[t.len() - 1], "frame times");
+                t.clear();
+            }
             // **PLATFORM GLUE** (not in the original): `NFS_DEMO=1` shows the frame rate, the GPU / graphics API and the
             // platform in the window title, for demo recordings (and keeps the window on top, `session.rs`)
             if nfs_game::config::cfg().nfs_demo.is_set()
@@ -79,10 +130,10 @@ impl App {
                 let gpu = nfs_renderer::ADAPTER_LABEL.get().map_or("", String::as_str);
                 let os = match std::env::consts::OS { "macos" => "macOS", "windows" => "Windows", "linux" => "Linux", o => o };
                 let arch = match std::env::consts::ARCH { "aarch64" => "arm64", a => a };
-                w.set_title(&format!("{} — {} fps · {gpu} · {os} {arch}", crate::brand::TITLE, self.frames));
+                w.set_title(&format!("{} — {} fps · {gpu} · {os} {arch}", crate::brand::TITLE, self.pace.frames));
             }
-            self.frames = 0;
-            self.fps_timer = Instant::now();
+            self.pace.frames = 0;
+            self.pace.fps_timer = Instant::now();
         }
         if idle {
             self.idle_wait();
@@ -175,10 +226,14 @@ impl App {
     fn fe_frame_controls(&mut self) {
         // every axis binding's band is the front end's own `<Axis>.Min` / `<Axis>.Max`, not a
         // constant of this port's (`nfs-input/src/gamepad.rs`)
-        if let Some(l) = self.fe.layout_preview.as_ref() {
-            let bands = l.deadzone_values();
-            self.input.axis_bands = bands;
+        if let Some(v) = self.fe.layout_preview.as_ref().filter(|l| l.has_deadzone()).map(|l| l.deadzone_all()).filter(|v| !v.is_empty()) {
+            if v != self.fe.deadzone {
+                tracing::debug!(pad0 = ?v.first(), "dead-zone values changed on the screen");
+            }
+            self.fe.deadzone = v;
         }
+        let dz = &self.fe.deadzone;
+        self.input.axis_bands = dz.get(self.fe.pads_sel).or(dz.first()).copied().unwrap_or(nfs_game::layout::DEADZONE_DEFAULT);
         // **A binding row waiting for a control polls the pads** — slot 1, 0x51C4E0, every frame
         // while it has focus: 0x51F3B0 against the baseline taken when it got it, and on a find
         // the same commit as a key's (`Bindings::assign`) and focus goes (0x51C5DE).
@@ -214,22 +269,21 @@ impl App {
         let cam_list = self.fe.camera_list;
         let for_screen = for_screen.map(|pads| (pads, self.hud_preview_pieces()));
         self.fe_room_tick(dt_ms);
-        // 0x4D2570 advances **every** layer's screen (+0x80, 0x4D25EB, bottom first), not only
-        // the top one: a covered screen still finishes its fade — and the bar and the layers
+        // 0x4D2570: a screen whose out is over gives way to the one waiting for it, or its layer
+        // is popped; then **every** layer's screen advances (+0x80, 0x4D25EB, bottom first), not
+        // only the top one: a covered screen still finishes its fade — and the bar and the layers
         // above take the first layer's (0x4D63C0 / 0x4D6300), so a frozen one would hold them
-        for (_, u) in self.fe.layout_under.iter_mut() {
-            u.advance_transition(dt_ms);
-        }
+        self.fe_layers_tick(dt_ms);
         // while 0x4D2850 drops the moves the widgets keep their pointer (`fe_input_swallowed`)
         let swallowed = self.fe_input_swallowed();
         if let Some(l) = self.fe.layout_preview.as_mut() {
-            l.advance_transition(dt_ms);
             // hand the screen the pointer, so its widgets can pick their `hover` state (§4.39)
             if swallowed {
                 l.set_pointer(self.fe.cursor);
             } else {
                 l.set_cursor(self.fe.cursor);
             }
+            l.set_pad_mark(self.fe.pad_target.is_some());
             if let Some((pads, hud_preview)) = for_screen {
                 l.set_pads(pads, self.fe.pads_sel);
                 l.set_camera_current(cam_cur);
@@ -350,6 +404,128 @@ impl App {
             self.bind_checks();
             }
         }
+    }
+}
+
+thread_local! {
+    /// **TEST GLUE** `NFS_WINDOW_SHOT`: how many of its ticks have been written
+    static WINDOW_SHOTS_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl App {
+    /// **TEST GLUE** (not the original's) `NFS_WINDOW_SHOT=<prefix>@<t1>,<t2>,…` (ascending game ticks; with `--follow` and no
+    /// `--autotest`, a windowed race that drives itself): the windowed loop's own frame drawn at the first frame whose game tick
+    /// reached each `t`, written as `<prefix>.w<tick>.png` — the reference a scripted still of the same tick (`--screenshot`,
+    /// `NFS_SHOT_TICKS`) is compared with; the process ends after the last one. With `NFS_OFFSCREEN_FRAMES=1` it is the very
+    /// image the frame drew (a hidden scripted window gives no drawable); without it the frame's scene drawn once more into an
+    /// image of the window's size right after the frame. Not during a replay. `Some((path, last))` when this frame is one.
+    fn window_shot_due(&self) -> Option<(String, bool)> {
+        let spec = nfs_game::config::cfg().nfs_window_shot.as_str()?;
+        let (prefix, ticks) = spec.rsplit_once('@')?;
+        let ticks: Vec<u64> = ticks.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        let replaying = self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted));
+        if self.vehicle.is_none() || self.race.is_none() || replaying {
+            return None;
+        }
+        let done = WINDOW_SHOTS_DONE.with(std::cell::Cell::get);
+        let due = ticks.get(done).is_some_and(|&t| self.tick >= t);
+        due.then(|| (format!("{prefix}.w{}.png", self.tick), done + 1 >= ticks.len()))
+    }
+
+    /// **TEST GLUE** `NFS_WINDOW_SHOT`: writes this frame's image (`px`, the offscreen frame's own) or, without one, the frame's
+    /// scene drawn again at the window's size; ends the process after the last.
+    fn window_shot_write(&mut self, out: &str, last: bool, px: Option<(u32, u32, Vec<u8>)>, cam: &Camera) {
+        WINDOW_SHOTS_DONE.with(|c| c.set(c.get() + 1));
+        let px = px.or_else(|| {
+            let r = self.renderer.as_mut()?;
+            let (w, h) = r.size();
+            r.render_to_image(&self.scene, cam, w, h).ok().map(|px| (w, h, px))
+        });
+        if let Some((w, h, px)) = px {
+            let _ = image::save_buffer(out, &px, w, h, image::ColorType::Rgba8);
+            tracing::info!(path = out, tick = self.tick, w, h, eye = ?cam.position, target = ?cam.target, "NFS_WINDOW_SHOT: the window's frame written");
+        }
+        if last {
+            std::process::exit(0);
+        }
+    }
+}
+
+/// **TEST GLUE** state of `NFS_FE_ANIM_LOG` (one windowed run, one thread).
+struct FeAnimLog {
+    start: Instant,
+    csv: std::io::BufWriter<std::fs::File>,
+    next_mark: u64,
+    stills: Vec<(u64, u32, u32, Vec<u8>)>,
+}
+
+thread_local! {
+    static FE_ANIM_LOG: std::cell::RefCell<Option<FeAnimLog>> = const { std::cell::RefCell::new(None) };
+}
+
+impl App {
+    /// **TEST GLUE** (not the original's): the front end's animation phases of every frame against the wall clock,
+    /// `<dir>/phases.csv`, and with `NFS_OFFSCREEN_FRAMES=1` the first drawn frame after each `<every>` ms of wall time
+    /// (`<dir>/w<ms>.png`, kept in memory and written at the end so the run's pacing is not disturbed). The log starts
+    /// on the first frame with a screen on show and ends the process after `<ms>` (default 10 000, every 250). For the
+    /// 60 / 120 fps comparison of the front end's clocks (`NFS_FPS_CAP`, `RE/notes/timing.md`).
+    fn fe_anim_log(&mut self, spec: &str, idle: bool, px: Option<(u32, u32, Vec<u8>)>) {
+        use std::io::Write;
+        let mut it = spec.split(':');
+        let dir = it.next().unwrap_or(".").to_string();
+        let total: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+        let every: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(250).max(1);
+        if self.fe.layout_preview.is_none() {
+            return;
+        }
+        let row = {
+            let l = self.fe.layout_preview.as_ref().expect("screen");
+            let (movies, cursor_ms) = l.anim_probe();
+            let spin = self.fe_room_of().map_or(0.0, |r| r.spin_turns(self.fe.ms));
+            let tr = self.fe.track_room.as_ref().map_or(String::from(","), |t| format!("{:.5},{}", t.yrot, t.frame));
+            let dealer = self.fe.dealer_row.as_ref().map_or(0.0, |d| d.progress);
+            let movies = movies.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("/");
+            (
+                self.frame_dt * 1000.0,
+                self.fe.ms,
+                l.ticks(),
+                self.fe.layout_name.clone().unwrap_or_default(),
+                movies,
+                cursor_ms,
+                spin,
+                l.transition().progress(),
+                tr,
+                dealer,
+            )
+        };
+        FE_ANIM_LOG.with(|cell| {
+            let mut g = cell.borrow_mut();
+            if g.is_none() {
+                let _ = std::fs::create_dir_all(&dir);
+                let Ok(f) = std::fs::File::create(format!("{dir}/phases.csv")) else { return };
+                let mut csv = std::io::BufWriter::new(f);
+                let _ = writeln!(csv, "wall_ms,frame_dt_ms,fe_ms,screen_ticks,screen,movie_chunks,cursor_ms,spin_turns,transition,track_yrot,track_frame,dealer_progress,idle");
+                *g = Some(FeAnimLog { start: Instant::now(), csv, next_mark: 0, stills: Vec::new() });
+            }
+            let s = g.as_mut().expect("log");
+            let wall = s.start.elapsed().as_secs_f64() * 1000.0;
+            let (dt, fe_ms, ticks, screen, movies, cursor_ms, spin, trans, tr, dealer) = row;
+            let _ = writeln!(s.csv, "{wall:.2},{dt:.3},{fe_ms},{ticks},{screen},{movies},{cursor_ms},{spin:.5},{trans},{tr},{dealer:.4},{}", idle as u8);
+            if wall as u64 >= s.next_mark
+                && let Some((w, h, px)) = px
+            {
+                s.stills.push((s.next_mark, w, h, px));
+                s.next_mark += every;
+            }
+            if wall as u64 >= total {
+                let _ = s.csv.flush();
+                for (mark, w, h, px) in s.stills.drain(..) {
+                    let _ = image::save_buffer(format!("{dir}/w{mark:05}.png"), &px, w, h, image::ColorType::Rgba8);
+                }
+                tracing::info!(dir, "NFS_FE_ANIM_LOG written");
+                std::process::exit(0);
+            }
+        });
     }
 }
 

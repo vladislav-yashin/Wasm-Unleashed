@@ -5,10 +5,13 @@ members = [
     "crates/nfs-formats",
     "crates/nfs-assets",
     "crates/nfs-math",
+    "crates/nfs-devdata",
+    "crates/nfs-gfxdata",
     "crates/nfs-physics",
     "crates/nfs-renderer",
     "crates/nfs-audio",
     "crates/nfs-input",
+    "crates/nfs-window",
     "crates/nfs-net",
     "crates/nfs-game",
     "crates/open-unleashed",
@@ -18,10 +21,13 @@ members = [
     "tools/track-viewer",
     "tools/car-viewer",
     "tools/format-dumper",
+    "tools/hd-pack",
 ]
+# the vendored wgpu-hal (`[patch.crates-io]` below) is a dependency, not a member: its own tests / examples are not built here
+exclude = ["third_party/wgpu-hal"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -31,31 +37,39 @@ nfs-platform = { path = "crates/nfs-platform" }
 nfs-formats = { path = "crates/nfs-formats" }
 nfs-assets = { path = "crates/nfs-assets" }
 nfs-math = { path = "crates/nfs-math" }
+nfs-devdata = { path = "crates/nfs-devdata" }
+nfs-gfxdata = { path = "crates/nfs-gfxdata" }
 nfs-physics = { path = "crates/nfs-physics" }
 nfs-renderer = { path = "crates/nfs-renderer" }
 nfs-audio = { path = "crates/nfs-audio" }
 nfs-input = { path = "crates/nfs-input" }
+nfs-window = { path = "crates/nfs-window" }
 nfs-net = { path = "crates/nfs-net" }
 nfs-game = { path = "crates/nfs-game" }
 
 thiserror = "2"
 anyhow = "1"
-glam = "0.33"
+glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-winit = "0.30"
 wgpu = "30"
+winit = "0.30"
 pollster = "1"
-# controllers: SDL3 built from the source `sdl3-src` ships and linked statically (zlib); only the joystick /
-# gamepad / haptic side (with HIDAPI, power and sensors, which the gamepad code uses) — no audio, video, GPU,
-# render, camera, dialog or tray, so no window and no focus change.
-# Raw sdl3-sys (no `sdl3` wrapper): the input layer needs a dozen calls
-sdl3-sys = { version = "0.7", features = ["build-from-source-static", "debug-impls", "sdl-unix-console-build", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-dialog", "no-sdl-tray"] }
+# the window, its event loop, keyboard / mouse / text input (`nfs-window`) and the controllers (`nfs-input`): SDL3 built
+# from the source `sdl3-src` ships and linked statically (zlib); the video subsystem and the joystick / gamepad / haptic
+# side (with HIDAPI, power and sensors, which the gamepad code uses) — no audio, GPU, render, camera, dialog or tray.
+# Raw sdl3-sys (no `sdl3` wrapper): the window layer and the input layer need a few dozen calls
+sdl3-sys = { version = "0.7", features = ["build-from-source-static", "debug-impls", "sdl-video", "no-sdl-audio", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-dialog", "no-sdl-tray"] }
 cpal = "0.18"
 libm = "0.2"
+
+# PLATFORM GLUE (shader cache): wgpu-hal 30.0.2 with the Direct3D 12 backend's compiled shaders kept on disk
+# (`third_party/README.md`, `RE/notes/shader-cache.md`); every other backend is the release unchanged
+[patch.crates-io]
+wgpu-hal = { path = "third_party/wgpu-hal" }
 
 [profile.release]
 debug = 1

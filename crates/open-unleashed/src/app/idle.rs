@@ -13,8 +13,9 @@ pub(crate) struct Presented {
     fog: Option<Fog>,
     sky_fog: Option<Fog>,
     /// the render target `(physical W, physical H, scale)`, the mip promotion and the fake-sort
-    /// mode — every renderer state the front end's frame depends on besides the scene
-    target: (u32, u32, u32, bool, FakeSortMode),
+    /// mode — every renderer state the front end's frame depends on besides the scene — and the sprites' sampling (ENHANCEMENT E53's
+    /// level on a front-end screen)
+    target: (u32, u32, u32, bool, FakeSortMode, u8),
 }
 
 /// Whether two sprites are the same draw, field by field, floats by their bits (so a NaN or a
@@ -44,29 +45,124 @@ fn same_sprite(a: &Sprite, b: &Sprite) -> bool {
         && *depth == b.depth
 }
 
+/// ENHANCEMENT E22 «auto»: the cap on the battery (frames a second).
+const BATTERY_FPS: f64 = 60.0;
+/// ENHANCEMENT E6 «immediate»: the front end's cap without a vsync (frames a second).
+const IMMEDIATE_FE_FPS: f64 = 120.0;
+
 impl App {
-    /// The optional **frame cap**: `NFS_FPS_CAP=<n>` holds the redraw loop to at most `n` frames a
-    /// second by sleeping out the rest of the frame (default off: the loop runs at the display's
-    /// pace, as before). Called at the top of every redraw arm, before the frame's `dt` is read, so
-    /// the sleep is part of that frame's time.
-    // PORT-DEVIATION D4 (RE/notes/PORT-DEVIATIONS.md): NFS_FPS_CAP, opt-in and off by default; the original has no frame cap.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn pace_frame(&self) {}
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn idle_wait(&self) {}
+    /// The frame cap in frames a second, `None` = uncapped. In priority order: `NFS_FPS_CAP=<n>`
+    /// (the port's own switch, D4: tests rely on it); ENHANCEMENT E22 (the menu row «ограничение
+    /// FPS»: 30 / 60 / 120 / 240 or the display's refresh rate); ENHANCEMENT E6 level 2
+    /// (immediate): the front end, which would otherwise spin a core without a vsync, at 120.
+    fn fps_cap(&self) -> Option<f64> {
+        if let Some(c) = nfs_game::config::cfg().nfs_fps_cap.as_str().and_then(|v| v.trim().parse::<f64>().ok()).filter(|c| *c >= 1.0) {
+            return Some(c);
+        }
+        // ENHANCEMENT E22: the menu's cap. "Display" with the display's own sync on (E6 off) is the
+        // sync itself: capping at exactly the refresh rate would only add a beat against it.
+        use nfs_renderer::Enhancements as Lvl;
+        let own_sync = self.enh.level(nfs_renderer::E6) != 0;
+        match self.enh.level(nfs_renderer::E22) {
+            l @ 1..=4 => return Some(Lvl::E22_FPS[l as usize - 1]),
+            Lvl::E22_DISPLAY if own_sync => return Some(self.display_refresh_hz()),
+            // ENHANCEMENT E22 «auto»: on the battery 60 frames a second (the GPU is what heats the machine), on mains
+            // power as «display»
+            Lvl::E22_AUTO if self.on_battery() => return Some(battery_fps(self.display_refresh_hz())),
+            Lvl::E22_AUTO if own_sync => return Some(self.display_refresh_hz()),
+            _ => {}
+        }
+        // ENHANCEMENT E6 (immediate): without a vsync the present does not pace the loop, so the
+        // front end (a 640x480 menu) would spin a core at full speed on every animated screen;
+        // hold it to 120 frames a second. The race stays uncapped (that is the point of the level).
+        (self.enh.level(nfs_renderer::E6) == Lvl::E6_IMMEDIATE && self.race.is_none() && self.vehicle.is_none()).then_some(IMMEDIATE_FE_FPS)
+    }
+
+    /// ENHANCEMENT E22 «auto»: whether the machine runs on its battery, asked of the OS every five seconds (a
+    /// platform that cannot say counts as mains power).
+    fn on_battery(&self) -> bool {
+        if let Some((at, b)) = self.pace.pace_battery.get()
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return b;
+        }
+        let b = crate::power::on_battery().unwrap_or(false);
+        if self.pace.pace_battery.get().is_none_or(|(_, old)| old != b) {
+            tracing::info!(battery = b, "power source (E22 auto)");
+        }
+        self.pace.pace_battery.set(Some((Instant::now(), b)));
+        b
+    }
+
+    /// ENHANCEMENT E22: the refresh rate of the monitor the window is on (SDL's display mode,
+    /// `refresh_rate_millihertz`), 60 when the platform does not say. Re-read every two seconds so
+    /// a window dragged to another display follows.
+    pub(crate) fn display_refresh_hz(&self) -> f64 {
+        if let Some((at, hz)) = self.pace.pace_refresh.get()
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return hz;
+        }
+        let hz = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mhz| mhz as f64 / 1000.0)
+            .filter(|hz| *hz >= 1.0)
+            .unwrap_or(60.0);
+        if self.pace.pace_refresh.get().is_none_or(|(_, old)| old != hz) {
+            tracing::info!(hz, "display refresh rate (E22)");
+        }
+        self.pace.pace_refresh.set(Some((Instant::now(), hz)));
+        hz
+    }
+
+    /// The optional **frame cap** (see [`fps_cap`](Self::fps_cap)): holds the redraw loop to at most
+    /// the cap's frames a second (default off: the loop runs at the display's pace, as before).
+    /// Called at the top of every redraw arm, before the frame's `dt` is read, so the wait is part
+    /// of that frame's time. A **deadline** scheduler: each frame's start is the previous deadline
+    /// plus one period (so a late wake-up does not stretch the next frame), sleeping to ~1 ms
+    /// before it and spinning the rest — the OS sleep alone overshoots by up to a millisecond or
+    /// more. A frame that ran more than a period late restarts the schedule (no burst to catch up).
+    // PORT-DEVIATION D4 (RE/notes/PORT-DEVIATIONS.md): NFS_FPS_CAP, opt-in and off by default; the original has no frame cap. ENHANCEMENT E22 is the menu row on the same pacer.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pace_frame(&self) {
-        if cfg!(target_arch = "wasm32") { return; }
-        let user = nfs_game::config::cfg().nfs_fps_cap.as_str().and_then(|v| v.trim().parse::<f64>().ok()).filter(|c| *c >= 1.0);
-        // PORT-DEVIATION D45 (RE/notes/PORT-DEVIATIONS.md): a race whose window is hidden presents at most 30 fps
+        // PORT-DEVIATION D45 (RE/notes/PORT-DEVIATIONS.md): a race whose window is hidden presents at most 30 fps;
+        // with E22's cap the slower of the two
         let hidden = self.vehicle.is_some() && self.window_hidden();
-        let Some(want) = frame_floor(user, hidden) else { return };
-        let spent = self.last_frame.elapsed();
-        if spent < want {
-            std::thread::sleep(want - spent);
+        let Some(period) = frame_floor(self.fps_cap(), hidden) else {
+            self.pace.pace_next.set(None);
+            return;
+        };
+        let now = Instant::now();
+        let mut target = self.pace.pace_next.get().map_or(now, |t| t + period);
+        if now > target + period {
+            target = now;
+        }
+        self.pace.pace_next.set(Some(target));
+        // the spin margin follows how far the OS sleep overshot lately (1 ms to start; 0.3..3 ms,
+        // decaying 2 % a frame), so the spin is as short as the timer allows
+        let spin = self.pace.pace_spin.get();
+        if let Some(sleep) = target.checked_duration_since(now).and_then(|d| d.checked_sub(spin)) {
+            std::thread::sleep(sleep);
+            let over = Instant::now().saturating_duration_since(target.checked_sub(spin).unwrap_or(now));
+            self.pace.pace_spin.set(spin.mul_f64(0.98).max(over.mul_f64(1.5)).clamp(Duration::from_micros(300), Duration::from_millis(3)));
+        }
+        while Instant::now() < target {
+            std::hint::spin_loop();
         }
     }
 
-    /// Whether the window is not on screen: winit's `Occluded(true)` (covered by other windows
+    /// Whether the window is not on screen: the window's `Occluded(true)` (SDL's occluded event) (covered by other windows
     /// entirely, another Space, a hidden app) or minimised. A window that is only unfocused, or
     /// partly covered, is visible and not counted.
     pub(crate) fn window_hidden(&self) -> bool {
-        self.occluded || self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true))
+        self.pace.occluded || self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true))
     }
 
     /// **The front end's idle redraw.** `true` when this frame would put exactly the pixels on the
@@ -83,7 +179,7 @@ impl App {
         let eligible = self.vehicle.is_none()
             && self.race.is_none()
             && self.fe.menu.is_some()
-            && (self.shot_target.is_none() || nfs_game::config::cfg().nfs_fe_idle_verify.is_set())
+            && (self.glue.shot_target.is_none() || nfs_game::config::cfg().nfs_fe_idle_verify.is_set())
             && self.scene.items.is_empty()
             && self.fe.room.is_empty()
             && self.fe.cars.is_empty()
@@ -100,8 +196,9 @@ impl App {
         }
         let (w, h, s) = self.hud_geometry();
         // the front end has no `SPECIALFX` level: no mip promotion, the fake-sort mode of level `None`
-        let target = (w, h, s.to_bits(), false, self.fakesort_mode(None));
-        let Scene { items: _, sprites, clear_color, sun_direction, ambient, mirror, headlight, headlight_decal, beacon, fog, sky_fog, lens_probe: _ } = &self.scene;
+        let sharp = if self.scene.fe_screen { self.renderer.as_ref().map_or(0, |r| r.enhancements().level(nfs_renderer::E53)) } else { 0 };
+        let target = (w, h, s.to_bits(), false, self.fakesort_mode(None), sharp);
+        let Scene { items: _, sprites, fe_screen: _, clear_color, sun_direction, ambient, mirror, headlight, headlight_decal, headlight_gain: _, beacon, fog, sky_fog, lens_probe: _, refl: _, shadows: _, spots: _, lamps: _, shafts: _, water: _, ao: _, eye: _, motion: _, rain: _, dof: _, haze: _, drops: _, contacts: _, sun_cars: _, cover: _, lbeam: _, near_sky: _ } = &self.scene;
         let plain = !mirror && headlight.is_none() && !headlight_decal && beacon.is_none();
         if plain
             && let Some(p) = &self.presented
@@ -131,8 +228,9 @@ impl App {
         }
         let (w, h, _) = self.hud_geometry();
         self.sync_gamma();
+        let cam = self.render_camera();
         let Some(r) = self.renderer.as_mut() else { return };
-        let img = r.render_to_image(&self.scene, &self.camera, w, h).expect("verify render");
+        let img = r.render_to_image(&self.scene, &cam, w, h).expect("verify render");
         if idle {
             assert!(self.idle_check.as_deref() == Some(img.as_slice()), "front-end idle redraw skipped a frame that differs from the one shown");
             tracing::debug!("front-end idle frame verified identical");
@@ -144,14 +242,27 @@ impl App {
     /// An idle front-end frame did no GPU work, so nothing paces the loop the way the present's
     /// vsync does: sleep out the rest of an 8 ms frame (120 Hz — never slower than the display's
     /// own cadence on a 60 Hz one would have been).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn idle_wait(&self) {
-        if cfg!(target_arch = "wasm32") { return; }
+        // a frame cap (D4 / E22) paces at the top of the next frame
+        if self.fps_cap().is_some() {
+            return;
+        }
         let want = Duration::from_millis(8);
-        let spent = self.last_frame.elapsed();
+        let spent = self.pace.last_frame.elapsed();
         if spent < want {
             std::thread::sleep(want - spent);
         }
     }
+}
+
+/// ENHANCEMENT E22 «auto» on the battery: about [`BATTERY_FPS`], as a whole fraction of the display's refresh rate (the
+/// rate divided by the largest whole number that keeps it at 60 or more), so every frame stays on the screen for the same
+/// number of refreshes: a flat 60 on a 144 Hz screen shows frames for 2 and 3 refreshes in turn and the picture stutters
+/// (seen on a 144 Hz Windows laptop). 144 Hz -> 72, 120 / 60 Hz -> 60, 165 Hz -> 82.5, 90 Hz -> 90; below 60 Hz the display's own.
+pub(crate) fn battery_fps(refresh_hz: f64) -> f64 {
+    let n = (refresh_hz / BATTERY_FPS).floor().max(1.0);
+    refresh_hz / n
 }
 
 /// The frame rate a race presents at most while its window is hidden.
@@ -159,8 +270,8 @@ impl App {
 pub(crate) const HIDDEN_FPS: f64 = 30.0;
 
 /// The shortest frame time the host holds the redraw loop to: the slower of `NFS_FPS_CAP` (D4) and,
-/// while the window is hidden, [`HIDDEN_FPS`]; `None` = no cap. (On the enhanced branch the
-/// frame-limit enhancement's value joins here as one more `min` of the rates.)
+/// while the window is hidden, [`HIDDEN_FPS`]; `None` = no cap. (`user_cap` is
+/// `fps_cap`: `NFS_FPS_CAP`, else ENHANCEMENT E22's menu cap.)
 pub(crate) fn frame_floor(user_cap: Option<f64>, hidden: bool) -> Option<Duration> {
     let rate = match (user_cap, hidden) {
         (Some(c), true) => Some(c.min(HIDDEN_FPS)),
@@ -184,5 +295,10 @@ mod tests {
         assert_eq!(frame_floor(Some(60.0), true), frame_floor(None, true));
         assert_eq!(frame_floor(Some(20.0), true), Some(Duration::from_secs_f64(1.0 / 20.0)));
         assert_eq!(frame_floor(Some(60.0), false), Some(Duration::from_secs_f64(1.0 / 60.0)));
+    }
+
+    #[test]
+    fn the_battery_cap_is_a_whole_fraction_of_the_refresh_rate() {
+        assert_eq!([60.0, 75.0, 90.0, 120.0, 144.0, 165.0, 240.0, 50.0].map(battery_fps), [60.0, 75.0, 90.0, 60.0, 72.0, 82.5, 60.0, 50.0]);
     }
 }

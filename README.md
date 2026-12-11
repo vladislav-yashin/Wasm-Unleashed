@@ -21,8 +21,8 @@ original's behaviour.
 
 The engine compiles to `wasm32-unknown-unknown` and runs entirely in the browser. Play the finished game on the
 project's home page: [porsche.nfs.place](https://porsche.nfs.place). To serve your own copy, see
-[browser build and hosting](packaging/web/README.md). Multiplayer is planned for a later stage and is not
-available in the browser build yet.
+[browser build and hosting](packaging/web/README.md). Browser multiplayer joins a native host by IPv4 through a
+[WebSocket relay](packaging/web/README.md#network-play).
 
 ## Documentation
 

@@ -6,7 +6,7 @@ impl App {
     /// Menu navigation shared by the keyboard and the gamepad.
     /// The keyboard's and the gamepad's menu keys go to the layout screen on show
     /// ([`Self::layout_key`]), else to the developer text menu ([`Self::text_menu_key`]).
-    pub(crate) fn menu_key(&mut self, key: MenuKey, event_loop: &ActiveEventLoop) {
+    pub(crate) fn menu_key(&mut self, key: MenuKey, event_loop: &LoopCtl) {
         // `--layout` browse mode: the screens navigate each other through their own `destination` fields
         if self.fe.layout_preview.is_some() {
             self.layout_key(key, event_loop);
@@ -16,7 +16,17 @@ impl App {
     }
 
     /// Navigate the previewed front-end screen: the buttons carry the name of the screen they lead to.
-    pub(crate) fn layout_key(&mut self, key: MenuKey, event_loop: &ActiveEventLoop) {
+    pub(crate) fn layout_key(&mut self, key: MenuKey, event_loop: &LoopCtl) {
+        // PORT-DEVIATION D54: the arrows, the pad and a pointer-placed Enter run on the virtual pointer
+        // (`pad/menu.rs`); what it leaves is the older Enter on `layout_sel`, which the mouse's release uses
+        if self.pad_menu_key(key, event_loop) {
+            return;
+        }
+        self.layout_key_sel(key, event_loop);
+    }
+
+    /// [`Self::layout_key`] on `layout_sel`, past the pointer's and the sliding screen's turn.
+    pub(crate) fn layout_key_sel(&mut self, key: MenuKey, event_loop: &LoopCtl) {
         let Some(l) = self.fe.layout_preview.as_ref() else {
             return;
         };
@@ -29,14 +39,8 @@ impl App {
         }
         let sel = self.fe.layout_sel.min(controls.len() - 1);
         match key {
-            MenuKey::Up => {
-                self.fe.layout_sel = (sel + controls.len() - 1) % controls.len();
-                self.fe.layout_nav_used = true;
-            }
-            MenuKey::Down => {
-                self.fe.layout_sel = (sel + 1) % controls.len();
-                self.fe.layout_nav_used = true;
-            }
+            // the arrows and the pad's keys never get here: `pad_menu_key` took them (D54)
+            MenuKey::Up | MenuKey::Down | MenuKey::Play | MenuKey::Options | MenuKey::Quit | MenuKey::TabPrev | MenuKey::TabNext | MenuKey::PageUp | MenuKey::PageDown | MenuKey::ScrollUp | MenuKey::ScrollDown => {}
             // A key reaches **no combo** (`controls.md` §4.171.8, CONFIRMED). A key is a type-2
             // event; 0x5289B0 hands it to the capture or the widget under the pointer, whose
             // slot 3 0x525F80 sends type 2 to slot 4, and `FeComboBox`'s (0x5B5C24 + 0x10) and
@@ -146,21 +150,21 @@ impl App {
                     self.bind_indicator_bars();
                     return;
                 }
-                // `carsetup.lay`'s three (0x4F1A30 / 0x4F1A50 / 0x4F1A70) on the garage car:
-                // `SAVESETTINGS` copies the setup over the backup (0x4EF4E0, after 0x4F14B0 has
-                // taken the sliders, which the port writes through as they move), `LOADSETTINGS`
-                // the backup over the setup (0x4EF4C0) and `DEFAULTSETTINGS` puts the
+                // `carsetup.lay`'s three (0x4F1A30 / 0x4F1A50 / 0x4F1A70) on the garage car
+                // (`OwnedCars.Car`, 0x4F18D0): `SAVESETTINGS` commits the sliders (0x4F14B0) and copies the setup over the backup (0x4EF4E0),
+                // `LOADSETTINGS` the backup over the setup (0x4EF4C0) and `DEFAULTSETTINGS` puts the
                 // constructor's defaults back (0x4EF500); the last two re-read the sliders
-                // (0x4F1080)
+                // (0x4F1080). Leaving the screen commits too (its destructor 0x4F1A00 calls
+                // 0x4F14B0), so an edit stays unless LOADSETTINGS took it back — `LOAD` is the cancel.
                 if let Some(cb @ ("SAVESETTINGS" | "LOADSETTINGS" | "DEFAULTSETTINGS")) = c.callback.as_deref()
                     && let Some(cu) = self.career.as_mut()
                 {
                     let sel = cu.car_sel.min(cu.career.garage.len().saturating_sub(1));
                     if let Some(o) = cu.career.garage.get_mut(sel) {
                         match cb {
-                            "SAVESETTINGS" => o.setup_backup = o.setup,
-                            "LOADSETTINGS" => o.setup = o.setup_backup,
-                            _ => o.setup = nfs_game::career::CAR_SETUP_DEFAULT,
+                            "SAVESETTINGS" => o.save_setup(),
+                            "LOADSETTINGS" => o.load_setup(),
+                            _ => o.default_setup(),
                         }
                     }
                     self.bind_indicator_bars();
@@ -184,6 +188,15 @@ impl App {
                     let default_colour = default_paint_colour(&self.fe_car_catalog());
                     if let Some(m) = self.fe.menu.as_mut() {
                         m.reset_track_rows(default_colour);
+                    }
+                    // the car row's reset is `zMergedList.Car` slot 0x2C(0) (0x510C75…0x510C92; 0x510CE5, 0x510D55), and
+                    // 0x4F49F0 hands a row inside list A to `OwnedCars.Car`'s own SetSelection (0x4F4A09…0x4F4A0F): with
+                    // a garage that is **garage car 0**, not the one picked before (measured on the
+                    // running original with a 25-car save)
+                    if let Some(&first) = self.owned_list().first()
+                        && let Some(c) = self.career.as_mut()
+                    {
+                        c.car_sel = first;
                     }
                 }
                 // each `SETTYPE*` first writes `Game.GameType` through the accessor's slot 0x2C —
@@ -269,7 +282,7 @@ impl App {
                     self.fe.comms_game_mode = mode;
                     if mode == 0 {
                         // (`update_check_tick`; set by fields: `l` borrows the screen)
-                        let ticks = netlobby::UPDATE_THREAD_TICKS;
+                        let ticks = crate::app::net::lobby::UPDATE_THREAD_TICKS;
                         if self.fe.update_check.is_none() {
                             self.fe.update_check = Some((ticks, true));
                         }
@@ -555,9 +568,10 @@ impl App {
                 }
                 // `carsetup.lay`'s `TESTDRIVECHECK` (0x4F1A90): unless 0x502420 says no
                 // (`fe_carsetup_blocked`), 0x4F14B0, then `0x4D2100("testdrivecarsetup", 1, 1)` —
-                // pushed over the setup screen. 0x4F14B0 is not read.
+                // pushed over the setup screen. 0x4F14B0 commits the sliders to the car.
                 if c.callback.as_deref() == Some("TESTDRIVECHECK") {
                     if !self.fe_carsetup_blocked() {
+                        self.carsetup_commit();
                         self.fe_open("testdrivecarsetup", 1, true);
                     }
                     return;
@@ -638,7 +652,7 @@ impl App {
     /// A key the screen's widgets did not take: the callback list's slot 4 first (`careerfirst`'s
     /// 0x506170 and the end-of-era show's 0x500770 take 0x1B — the movie circle's tick 0x4CD410
     /// then sees ESC down and opens `tournament`; the show's tick goes back), then 0x4D2970.
-    pub(crate) fn fe_key_code(&mut self, code: u8, event_loop: &ActiveEventLoop) {
+    pub(crate) fn fe_key_code(&mut self, code: u8, event_loop: &LoopCtl) {
         if !self.fe_callback_key(code) {
             self.fe_manager_key(code, event_loop);
         }
@@ -677,7 +691,7 @@ impl App {
         l.in_transition() || room_busy
     }
 
-    fn fe_manager_key(&mut self, code: u8, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn fe_manager_key(&mut self, code: u8, event_loop: &LoopCtl) -> bool {
         let button_enabled = |b: &Option<nfs_game::layout::LayoutScreen>, name: &str| {
             b.as_ref().and_then(|b| b.widgets_named(&[name]).first().map(|(i, _)| !b.widget_disabled(*i))).unwrap_or(false)
         };
@@ -737,6 +751,7 @@ impl App {
     pub(crate) fn fe_apply_combo_drag(&mut self) {
         // `NFS5.CHRONICLESLIDER`'s knob (0x4D0F20) rides the same move events
         self.chronicle_slider_move();
+        self.carsetup_slider_move();
         if let (Some((index, gy, at)), Some((cx, cy))) = (self.fe.combo_drag, self.fe.cursor) {
             let Some(l) = self.fe.layout_preview.as_ref() else { return };
             if !matches!(l.combo_scroll_at(cx, cy), Some((i, 3 | 4)) if i == index) {
@@ -753,7 +768,7 @@ impl App {
 
     /// The front end's left button, press or release — `window_event`'s own arm, and the
     /// `NFS_FE_CLICKS` screenshot diagnostic (tooling: a scripted click through the same path).
-    pub(crate) fn fe_left_button(&mut self, event_loop: &ActiveEventLoop, down: bool) {
+    pub(crate) fn fe_left_button(&mut self, event_loop: &LoopCtl, down: bool) {
         if let Some(l) = self.fe.layout_preview.as_mut() {
             l.set_pressed(down);
         }
@@ -785,8 +800,10 @@ impl App {
         }
         if down {
             self.chronicle_slider_press();
+            self.carsetup_slider_press();
         } else {
             self.fe.chronicle_slider_drag = None;
+            self.fe.carsetup_slider_drag = None;
         }
         // `NFS5.ChroniclePicture` drags its picture about: slot 5 takes hold, slot 8
         // pans, slot 9 lets go (§4.119)
@@ -1304,6 +1321,14 @@ impl App {
                 self.bind_lists();
                 return;
             }
+            // ENHANCEMENT framework (`nfs_game::enhanced`): the buttons of the «Улучшения» panel live in a
+            // panel, which `controls()` does not list — the release on one runs its port-own callback
+            if !down
+                && let Some(cb) = self.fe.layout_preview.as_ref().and_then(|l| l.callback_at(hit)).filter(|cb| cb.starts_with("ENH"))
+            {
+                self.enh_panel_callback(&cb, event_loop);
+                return;
+            }
             let controls = self.fe.layout_preview.as_ref().map(|l| l.controls()).unwrap_or_default();
             // a combo takes focus on the **release** (0x4C6CC1, after sound 2 at
             // 0x4C6C97), and focus is what opens its list (0x4C53A0) — clicking the open
@@ -1318,7 +1343,14 @@ impl App {
             // 0x4BC690 (0x4C6C33) and plays sound **5** (0x4C6C38); it does not open.
             // Anywhere else in `backrect` it opens on sound **2** (0x4C6C97), only with
             // rows to show (slot 9 ≠ 0, 0x4C6C4F).
-            let combos = self.fe.layout_preview.as_ref().map(|l| l.combo_sliders()).unwrap_or_default();
+            // ENHANCEMENT ENH-UPSCALER: an inactive row of the «Улучшения» panel (`state=disabled`: its setting cannot act now) neither opens
+            // nor steps
+            let combos: Vec<_> = self
+                .fe
+                .layout_preview
+                .as_ref()
+                .map(|l| l.combo_sliders().into_iter().filter(|c| !(l.widget_disabled_routed(c.index) && c.accessor.as_deref().is_some_and(|a| a.starts_with(nfs_game::enhanced::ACCESSOR_PREFIX)))).collect())
+                .unwrap_or_default();
             let strip = !down
                 && was_open != Some(hit)
                 && self.fe.cursor.is_some_and(|(cx, cy)| self.fe.layout_preview.as_ref().is_some_and(|l| l.in_combo_strip(hit, cx, cy)));

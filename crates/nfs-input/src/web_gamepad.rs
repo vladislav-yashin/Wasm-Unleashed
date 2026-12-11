@@ -223,7 +223,8 @@ const WEB_SUSTAIN_MS: u32 = 2_000;
 
 pub struct Gamepads {
     pads: Vec<(String, PadSnapshot)>,
-    previous: Vec<PadSnapshot>,
+    held_menu: Vec<crate::MenuNav>,
+    menu_hold: crate::MenuHold,
     hotplug: bool,
     /// set when a controller that can rumble was connected; taken by [`Gamepads::take_ff_hotplug`]
     ff_hotplug: bool,
@@ -232,16 +233,32 @@ pub struct Gamepads {
 
 impl Default for Gamepads {
     fn default() -> Self {
-        Self { pads: Vec::new(), previous: Vec::new(), hotplug: false, ff_hotplug: false, rumbler: Rumbler::new(WEB_SUSTAIN_MS) }
+        Self { pads: Vec::new(), held_menu: Vec::new(), menu_hold: Default::default(), hotplug: false, ff_hotplug: false, rumbler: Rumbler::new(WEB_SUSTAIN_MS) }
     }
 }
 
+pub use crate::pad_kind::PadKind;
+
 impl Gamepads {
+    pub fn none() -> Self { Self::default() }
+
+    pub fn pad_kind(&self) -> Option<PadKind> {
+        let (id, _) = self.pads.first()?;
+        let id = id.to_ascii_lowercase();
+        Some(if id.contains("playstation") || id.contains("dualsense") || id.contains("dualshock") || id.contains("054c") {
+            PadKind::PlayStation
+        } else if id.contains("nintendo") || id.contains("057e") {
+            PadKind::Nintendo
+        } else {
+            PadKind::Xbox
+        })
+    }
+
     pub fn new() -> Self { Self::default() }
     pub fn poll(&mut self, input: &mut InputState) {
         let Some(window) = web_sys::window() else { return };
         let Ok(devices) = window.navigator().get_gamepads() else { return };
-        self.previous = self.pads.iter().map(|(_, p)| *p).collect();
+        let previous_count = self.pads.len();
         self.pads.clear();
         for value in devices.iter() {
             let Ok(pad) = value.dyn_into::<web_sys::Gamepad>() else { continue };
@@ -255,24 +272,41 @@ impl Gamepads {
             snapshot.triggers = [6, 7].map(|i| (button(i).map_or(0.0, |b| b.value()).clamp(0.0, 1.0) * 32767.0) as i16);
             snapshot.dpad = [12, 15, 13, 14].map(pressed);
             for (slot, browser) in [(0,0),(1,1),(2,3),(3,2),(6,4),(7,5),(10,8),(11,9),(12,16),(13,10),(14,11)] { snapshot.buttons[slot] = pressed(browser); }
-            let prior = self.previous.get(self.pads.len()).copied().unwrap_or_default();
-            for (index, nav) in [(0,crate::MenuNav::Up),(1,crate::MenuNav::Right),(2,crate::MenuNav::Down),(3,crate::MenuNav::Left)] {
-                if snapshot.dpad[index] && !prior.dpad[index] { input.pad_menu.push(nav); }
-            }
-            for (index, nav) in [(0,crate::MenuNav::Select),(1,crate::MenuNav::Back),(2,crate::MenuNav::Alt),(3,crate::MenuNav::Aux)] {
-                if snapshot.buttons[index] && !prior.buttons[index] { input.pad_menu.push(nav); }
-            }
-            for (axis, negative, positive) in [(0,crate::MenuNav::Left,crate::MenuNav::Right),(1,crate::MenuNav::Up,crate::MenuNav::Down)] {
-                let direction = |value: i16| if value < -19660 { -1 } else if value > 19660 { 1 } else { 0 };
-                let next = direction(snapshot.sticks[axis]);
-                if next != 0 && next != direction(prior.sticks[axis]) { input.pad_menu.push(if next < 0 { negative } else { positive }); }
-            }
             self.pads.push((pad.id(), snapshot));
         }
-        self.hotplug |= self.pads.len() != self.previous.len();
+        self.hotplug |= self.pads.len() != previous_count;
+        let mut held = Vec::new();
+        for (_, pad) in &self.pads {
+            use crate::MenuNav::*;
+            let [x, y, _, right_y] = pad.sticks;
+            let [lt, rt] = pad.triggers;
+            let [up, right, down, left] = pad.dpad;
+            for (key, active) in [
+                (Up, up || y < -19660), (Down, down || y > 19660),
+                (Left, left || x < -19660), (Right, right || x > 19660),
+                (Select, pad.buttons[0]), (Back, pad.buttons[1]),
+                (Alt, pad.buttons[2]), (Aux, pad.buttons[3]),
+                (Prev, pad.buttons[6]), (Next, pad.buttons[7]),
+                (View, pad.buttons[10]), (Start, pad.buttons[11]),
+                (PageUp, lt > 19660), (PageDown, rt > 19660),
+                (ScrollUp, right_y < -19660), (ScrollDown, right_y > 19660),
+            ] {
+                if active && !held.contains(&key) { held.push(key); }
+            }
+        }
+        let now = nfs_platform::time::Instant::now();
+        for key in self.held_menu.iter().filter(|key| !held.contains(key)) {
+            self.menu_hold.release(*key);
+        }
+        for key in held.iter().filter(|key| !self.held_menu.contains(key)) {
+            input.pad_menu.push(*key);
+            self.menu_hold.press(*key, now);
+        }
+        self.held_menu = held;
+        input.pad_menu_repeat.extend(self.menu_hold.due(now));
         // PAD-HANG: force feedback is armed once, at the race's start, so a controller that
         // appears later (or that the browser only reveals after a button press) re-arms it
-        if self.pads.len() > self.previous.len() && rumble_available() {
+        if self.pads.len() > previous_count && rumble_available() {
             self.ff_hotplug = true;
         }
         // a sustained level the rate limit held back, or the end of a pulse, goes out now

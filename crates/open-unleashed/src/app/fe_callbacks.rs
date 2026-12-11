@@ -21,7 +21,7 @@ impl App {
     /// `DealerCar` accessors' reset `SETNAMETHENBACK` makes before loading. Each path ends in
     /// 0x505570 (`fe_tournament_refresh`). The picture is `[0x5D8F2C]` (`App::fe`'s `driver_picture`), which the
     /// eight `NFS5.PLAYERDRIVERPICTURE`s set (0x4CF940) and `CREATEPLAYERENTER` resets to 8.
-    pub(crate) fn player_callback(&mut self, cb: &str, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn player_callback(&mut self, cb: &str, event_loop: &LoopCtl) -> bool {
         use nfs_game::dialog::DialogKind;
         let dir = nfs_game::save::save_dir();
         match cb {
@@ -42,10 +42,10 @@ impl App {
                 self.rebuild_track_lists();
                 if self.career.as_mut().is_some_and(|c| c.switch_profile(&p)) {
                     self.fe.user_sel = None;
-                    self.apply_saved_profile();
+                    self.apply_saved_profile(true);
                     // 0x4DE040 after the load (0x510701): a series the file carried is cancelled here —
                     // only the start-up and after-race loads (0x4D3B52) keep it running
-                    if let Some(k) = self.knockout.as_mut() {
+                    if let Some(k) = self.ko.knockout.as_mut() {
                         k.state.active = false;
                     }
                     self.fe_back_callback(event_loop);
@@ -97,8 +97,8 @@ impl App {
                     // the start-up options — onto the live state, as every load does, then
                     // 0x4DE040 (the series cancelled). *(Until 2026-09-26 the options of the
                     // profile that was up stayed.)*
-                    self.apply_saved_profile();
-                    if let Some(k) = self.knockout.as_mut() {
+                    self.apply_saved_profile(true);
+                    if let Some(k) = self.ko.knockout.as_mut() {
                         k.state.active = false;
                     }
                     // 0x4D23F0(−1): the layer's whole history, sound 4 (inside `fe_back`)

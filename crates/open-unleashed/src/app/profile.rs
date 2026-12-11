@@ -8,7 +8,7 @@ impl App {
     /// modules save the globals as they are, so whatever the front end has is what a save writes.
     pub(crate) fn sync_save_side_state(&mut self) {
         // the block `[0x690410]` as it stands, verbatim
-        let ko = self.knockout.as_ref().map(|k| nfs_game::save::KnockoutProgress::from_state(&k.state));
+        let ko = self.ko.knockout.as_ref().map(|k| nfs_game::save::KnockoutProgress::from_state(&k.state));
         let playlist = self.current_playlist();
         let settings = self.current_settings();
         if let Some(c) = self.career.as_mut() {
@@ -22,9 +22,9 @@ impl App {
             // with none drawn yet, what the profile loaded stays
             let sel = self.fe.menu.as_ref().or(self.fe.menu_template.as_ref()).map(|m| m.opp_car as u32);
             if let Some(sel) = sel
-                && !self.opp_cars.is_empty()
+                && !self.ko.opp_cars.is_empty()
             {
-                c.side.opponent_cars = Some((sel, self.opp_cars.iter().map(|o| nfs_game::save::opponent_car_image(&c.tables, o)).collect()));
+                c.side.opponent_cars = Some((sel, self.ko.opp_cars.iter().map(|o| nfs_game::save::opponent_car_image(&c.tables, o)).collect()));
             }
             c.side.playlist = playlist;
             c.side.settings = settings;
@@ -90,12 +90,8 @@ impl App {
                 .unwrap_or(self.num_opponents),
             traffic: self.fe.menu.as_ref().map(|m| m.traffic).unwrap_or(0),
             ko_opponents: self.fe.menu.as_ref().map(|m| m.ko_opponents).unwrap_or(4),
-            // the sixteen dead-zone values as the screen has them, for pad 0
-            deadzone: self
-                .fe.layout_preview
-                .as_ref()
-                .map(|l| l.deadzone_values().map(|p| [p[0] as u32, p[1] as u32]))
-                .unwrap_or([[0, 127]; 8]),
+            // the sixteen dead-zone values of pad 0
+            deadzone: self.fe.deadzone.first().copied().unwrap_or(nfs_game::layout::DEADZONE_DEFAULT).map(|p| [p[0].max(0) as u32, p[1].max(0) as u32]),
             controls: self.saved_control_fields(),
             options: self.saved_option_indices(),
             // the peer-to-peer screen's list, in the profile's option block (`Comms.IPList`, 0x4B8D70)
@@ -116,10 +112,15 @@ impl App {
         // `Camera.1 … Camera.4` and `Camera.Current` (`FEPositionableAccessor`, 0x4BC460): the car's
         // camera list and the slot the Options screen has selected — `savegame.md` §9 had them
         // "deliberately not ported" until the list took effect in a race (§4.89a)
-        for (i, v) in self.fe.camera_list.iter().enumerate() {
-            out.push((format!("Camera.{}", i + 1), *v as u32));
-        }
-        out.push(("Camera.Current".into(), self.fe.camera_current as u32));
+        out.extend(camera_options(&self.fe.camera_list, self.fe.camera_current));
+        // three more the original's block carries and the port has the state of (ISS4-CAMSAVE's
+        // audit against `native_TEST.sav`): `Game.GameType` (`FEIntAccessor` 0x4BA310 at 0x4E55B0,
+        // range 0…12, default 0 — the index is the value), `Comms.GameMode` (`FEPositionableAccessor`,
+        // the counted list of 4 built at 0x50BBBE) and `Factory.ProfileNum` (the counted list of 6,
+        // 0x5196D0)
+        out.push(("Game.GameType".into(), u32::from(self.fe.game_type)));
+        out.push(("Comms.GameMode".into(), self.fe.comms_game_mode));
+        out.push(("Factory.ProfileNum".into(), self.fe.factory_profile as u32));
         out.extend(RANGE_ACCESSORS.iter().filter_map(|(n, ..)| self.range_value(n).map(|(v, lo, _)| (n.to_string(), (v - lo) as u32))));
         // the knockout table `Track1..7.*` (0x4F9790), each its list index: `Laps` 0…7 (the count
         // less one, 0x4FC1BC), `Direction` 0…3, `Traffic` 0…3 — `Track1.Laps` / `.Traffic` are
@@ -142,6 +143,9 @@ impl App {
             out.push(("Knockout.TrackNumber".into(), m.ko_sel as u32));
             // `Game.Difficutly`'s list index (0x4BC460, `[this+0x18]`)
             out.push(("Game.Difficutly".into(), u32::from(m.difficulty)));
+            // `Game.Damage` (`FEBoolAccessor`, registered at 0x4E55DD with 1): the quick race's
+            // damage switch — the original's fresh profile carries it (`native_TEST.sav`: 1)
+            out.push(("Game.Damage".into(), u32::from(m.damage)));
             out.push(("LoopedTrack.Track".into(), m.looped_idx as u32));
         }
         out
@@ -152,12 +156,21 @@ impl App {
     /// accessor through 0x4BC480 → `SetSelection` 0x4BC240 (the index clamped into the list), the
     /// race-screen counts, the CD player's list (0x4BE170) and the knockout block (0x4DDD60), which
     /// replaces whatever series was running. A profile without a `.sav` keeps everything.
-    pub(crate) fn apply_saved_profile(&mut self) {
+    ///
+    /// `modes`: also the front end's own mode accessors (`Game.GameType`, `Comms.GameMode`,
+    /// `Factory.ProfileNum`). False only for the port's diagnostic starts (`--fe=<screen>`, a
+    /// command-line race), which meet no `LoadInfo` in the original and set those themselves.
+    pub(crate) fn apply_saved_profile(&mut self, modes: bool) {
         self.apply_saved_controls();
         let Some(c) = self.career.as_ref() else { return };
         let Some(s) = nfs_platform::fs::read(c.profile.path(&c.save_dir)).ok().and_then(|d| nfs_formats::sav::SaveFile::parse(&d).ok()) else { return };
         let side = nfs_game::save::side_from_sav(&s);
         use nfs_game::save::clamp_index;
+        // the sixteen `FEControllerDeadZoneAccessor`s' Load: pad 0's values as saved (the other pads keep theirs)
+        self.fe.deadzone[0] = side.settings.deadzone.map(|p| [p[0].min(127) as i32, p[1].min(127) as i32]);
+        if let Some(l) = self.fe.layout_preview.as_mut() {
+            l.set_deadzone_all(self.fe.deadzone.clone());
+        }
         // `Comms.IPList`'s Load 0x4B8E00: the strings, then the selection through `SetSelection` 0x4BC240
         if let Some((items, sel)) = side.settings.ip_list.clone() {
             let sel = clamp_index(sel, items.len() as u32);
@@ -179,14 +192,17 @@ impl App {
                 } else {
                     self.choices.insert(Self::choice_slot(name, key).to_string(), v);
                 }
-            } else if let Some(slot) = name.strip_prefix("Camera.").and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=4).contains(n)) {
-                // `Camera.1 … Camera.4` (`FEPositionableAccessor`, Save / Load 0x4BC460 / 0x4BC480): the
-                // car's camera list as the Options screen left it (`controls.md` §4.89a). The original
-                // loads the plain dword through `SetSelection`; nothing clamps a positionable accessor.
-                self.fe.camera_list[slot - 1] = *d as i32;
-            } else if name == "Camera.Current" {
-                // the slot `NFS5.CAMERASELECT` last chose; the port indexes its four slots with it
-                self.fe.camera_current = (*d as usize).min(3);
+            } else if apply_camera_option(name, *d, &mut self.fe.camera_list, &mut self.fe.camera_current) {
+                // `Camera.1 … Camera.4` / `Camera.Current`: the camera tab as it was saved (§4.89a)
+            } else if matches!(name, "Game.GameType" | "Comms.GameMode" | "Factory.ProfileNum") {
+                if modes {
+                    match name {
+                        // the range 0…12 (0x4BA310 at 0x4E55B0, 0x4E55A1 pushes the 12), clamped by 0x4BC240
+                        "Game.GameType" => self.fe.game_type = clamp_index(*d, 13) as u8,
+                        "Comms.GameMode" => self.fe.comms_game_mode = clamp_index(*d, 4),
+                        _ => self.fe.factory_profile = clamp_index(*d, 6) as usize,
+                    }
+                }
             } else if let Some((_, key, _, lo, hi)) = RANGE_ACCESSORS.iter().find(|(n, ..)| *n == name) {
                 let v = clamp_index(*d, (hi - lo + 1) as u32) as i32 + lo;
                 let a = &mut self.snd.audio_settings;
@@ -244,6 +260,9 @@ impl App {
                         m.set_ko_row(row, k);
                     } else if name == "Game.Difficutly" {
                         m.difficulty = clamp_index(*d, 3) as u8;
+                    } else if name == "Game.Damage" {
+                        // the two rows of `FEBoolAccessor` (0x4B8770: 1 = on)
+                        m.damage = clamp_index(*d, 2) == 1;
                     } else if name == "Knockout.TrackNumber" {
                         m.ko_sel = clamp_index(*d, 7) as usize;
                         m.fit_ko();
@@ -257,7 +276,7 @@ impl App {
         // option files were written) — port-only migration, [`App::hud_cfg_seed`]; with the file the
         // record is the master and the `.sav`'s values are the echo the original also keeps
         self.hud_cfg_ensure();
-        if !self.hud_cfg.borrow().from_profile {
+        if !self.hud_state.hud_cfg.borrow().from_profile {
             for (slot, v) in display_seed {
                 self.hud_cfg_seed(slot, v);
             }
@@ -268,7 +287,7 @@ impl App {
             if let Some(m) = self.fe.menu.as_mut() {
                 m.opp_car = clamp_index(*sel, 5) as u8;
             }
-            self.opp_cars = cars.iter().map(nfs_game::save::opponent_car_of).collect();
+            self.ko.opp_cars = cars.iter().map(nfs_game::save::opponent_car_of).collect();
         }
         // the CD player's list. *Port-only:* every `.sav` this port wrote before 2026-09-26 has
         // an empty `CDPlayer` module whatever the list was (the module was fed from a copy only a
@@ -284,7 +303,7 @@ impl App {
         // series saved running goes on at its `race_index` with the rows and cars loaded above,
         // as the knockout screen's next launch finds it active (0x4D52CB). *(Until 2026-09-26
         // the port dropped it: it saved neither `OpponentCar.Car` nor `Track1..7.*`.)*
-        self.knockout = side.knockout.as_ref().map(|k| KnockoutSeries { state: k.to_state(), message: String::new() });
+        self.ko.knockout = side.knockout.as_ref().map(|k| KnockoutSeries { state: k.to_state(), message: String::new() });
         if let Some(c) = self.career.as_mut() {
             // `OwnedCars.Car` (0x4F5B70 → 0x4F0A30 → 0x4BC240): the saved index, clamped
             // against the garage's count
@@ -482,5 +501,79 @@ impl App {
         } else {
             "zMergedList.Car"
         }
+    }
+}
+
+/// `Camera.1 … Camera.4` and `Camera.Current` as the accessor block carries them
+/// (`FEPositionableAccessor`, Save 0x4BC460: the dword `[this+0x18]`): the car's camera list and
+/// the slot the camera tab has selected (`controls.md` §4.89a).
+pub(crate) fn camera_options(list: &[i32; 4], current: usize) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = list.iter().enumerate().map(|(i, v)| (format!("Camera.{}", i + 1), *v as u32)).collect();
+    out.push(("Camera.Current".into(), current as u32));
+    out
+}
+
+/// One accessor of the block onto the camera state, when it is one of [`camera_options`]' five
+/// (Load 0x4BC480 → `SetSelection`). Returns whether it was.
+pub(crate) fn apply_camera_option(name: &str, d: u32, list: &mut [i32; 4], current: &mut usize) -> bool {
+    if let Some(slot) = name.strip_prefix("Camera.").and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=4).contains(n)) {
+        // the plain dword through `SetSelection`; nothing clamps a positionable accessor
+        list[slot - 1] = d as i32;
+        true
+    } else if name == "Camera.Current" {
+        // the slot `NFS5.CAMERASELECT` last chose; the port indexes its four slots with it
+        *current = (d as usize).min(3);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::career_ui::CareerUi;
+
+    /// ISS4-CAMSAVE: the camera tab's list and slot survive the quit's save (0x4D52EA,
+    /// `App::fe_quit_save` -> `CareerUi::save`) and come back through the next start's `LoadInfo`
+    /// (0x4DE9B0 -> `apply_camera_option`); and with no profile loaded yet (the first entry's chooser
+    /// unanswered, `[0x691DC8]` empty) the save writes nothing (0x4DEDB9).
+    #[test]
+    fn the_quit_save_keeps_the_camera_tab_and_needs_a_loaded_name() {
+        let Ok(paths) = GamePaths::locate() else {
+            eprintln!("skipping: original game data not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("nfs-camsave-{}", std::process::id()));
+        let _ = nfs_platform::fs::remove_dir_all(&dir);
+        let mut ui = CareerUi::load(&paths).unwrap();
+        ui.save_dir = dir.clone();
+        assert!(ui.create_profile("Cam", 8));
+        let p = nfs_game::save::Profile::new("Cam", 8);
+        let file = p.path(&dir);
+        let created = nfs_platform::fs::read(&file).unwrap();
+        // the first entry: the career blank, no name - a quit then writes nothing
+        ui.profile = p.clone();
+        ui.blank_before_chooser();
+        ui.side.settings.options = camera_options(&[3, 3, 3, 3], 3);
+        ui.save();
+        assert_eq!(nfs_platform::fs::read(&file).unwrap(), created, "no save before the chooser is answered");
+        // the chooser answered; the camera tab: slot 3 selected, pictures 2 / 3 / 0 / 1 assigned
+        assert!(ui.switch_profile(&p));
+        let (list, current) = ([2, 3, 0, 1], 2);
+        ui.side.settings.options = camera_options(&list, current);
+        ui.side.settings.options.push(("Game.Damage".into(), 0));
+        ui.save();
+        // a fresh process: start-up, then the chooser's load
+        let mut fresh = CareerUi::load(&paths).unwrap();
+        fresh.save_dir = dir.clone();
+        assert!(fresh.switch_profile(&p));
+        let (mut got_list, mut got_current) = ([0, 1, 2, 3], 0);
+        for (n, d) in &fresh.side.settings.options {
+            apply_camera_option(n, *d, &mut got_list, &mut got_current);
+        }
+        assert_eq!((got_list, got_current), (list, current));
+        assert!(fresh.side.settings.options.iter().any(|(n, d)| n == "Game.Damage" && *d == 0), "the damage switch is saved too");
+        let _ = nfs_platform::fs::remove_dir_all(&dir);
     }
 }

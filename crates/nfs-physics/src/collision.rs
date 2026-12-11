@@ -3,6 +3,10 @@
 use crate::quadtree::Entry;
 use glam::Vec3;
 
+/// `[0x5B3E0C]` = `0x3F7FF972` (0.99990): the triangle patch normal's `y` ceiling, 0x485F90 (0x486010 compare,
+/// 0x486020 store of the same bits).
+const TRI_NORMAL_Y_CAP: f32 = f32::from_bits(0x3F7F_F972);
+
 /// Which patch ctor the original builds a `pr` primitive's shapes with (`RE/notes/
 /// suspension-collision.md` §1.2, `RE/STRUCTURES.md` §2): quad `0x4853C0` (4 vertex pointers —
 /// **one quad, two triangles, is one tree entry**) or triangle `0x485C50` (3 vertex pointers, one
@@ -140,9 +144,21 @@ impl PatchTracker {
         self.changed = self.patch != old;
         if let Some((a, b, c, w)) = self.patch {
             self.word = w & 0xFFFF;
-            let mut n = (b - a).cross(c - a).normalize_or_zero();
+            // 0x485F90: the edges are `f32` subtractions (0x485F99…0x485FD9), the cross 0x532880 (0x56E8F5, one rounding per
+            // component) of `(v0 − v2)` and `(v1 − v0)` — the same plane as `(b − a) × (c − a)`, the negation exact — and
+            // 0x5328D0 normalises with the reciprocal in the register
+            let mut n = crate::x87::normalize_x87(crate::x87::cross_x87(b - a, c - a));
             if n.y < 0.0 {
                 n = -n;
+            }
+            // The triangle patch's normal, `WTreeElem_Tri` vtbl+0x14 = 0x485F90 (what `Tracker::normal()`
+            // 0x474320 caches at `+0xC`): the normalised cross product, then — 0x486010…0x486020 —
+            // `if !(n.y < [0x5B3E0C]) { n.y = 0x3F7FF972 }`: the constant is that same bit pattern
+            // (0.99990), so a patch flatter than that stores `n.y = 0.9999` and the vector is no longer
+            // unit (`|n|` = 0.9999). Every flat patch's plane normal, `Car_placeAtSlice`'s up row and
+            // the `BodyHeight` plane test (0x49C27D) read it.
+            if n.y >= TRI_NORMAL_Y_CAP {
+                n.y = TRI_NORMAL_Y_CAP;
             }
             self.normal = n;
         } else {
@@ -161,7 +177,7 @@ impl PatchTracker {
     pub fn patch_height(&self, x: f32, z: f32) -> Option<f32> {
         let (p0, _, _, _) = self.patch?;
         let n = self.normal;
-        Some(p0.y - ((x - p0.x) * n.x + (z - p0.z) * n.z) / n.y)
+        Some(plane_height_x87(p0, n, x, z))
     }
 
     /// 0x499520, `Car_refreshGroundPlane`.
@@ -208,7 +224,7 @@ impl PatchTracker {
     pub fn plane_height(&self, x: f32, z: f32) -> f32 {
         let q = self.plane_point;
         let n = self.fallback_normal();
-        q.y - ((x - q.x) * n.x + (z - q.z) * n.z) / n.y
+        plane_height_x87(q, n, x, z)
     }
 
     /// The normal of that fallback plane — `car+0x3E8` when `car+0x3EC > 0.1` (`[0x5B2604]`,
@@ -218,6 +234,14 @@ impl PatchTracker {
     pub fn fallback_normal(&self) -> Vec3 {
         if self.plane_normal.y > 0.1 { self.plane_normal } else { Vec3::Y }
     }
+}
+
+/// 0x499C37…0x499C77 (patch) and 0x499C09…0x499C2E (kept plane): `((−((x − q.x)·n.x)) − (z − q.z)·n.z) / n.y + q.y`, a
+/// chain of `fsub` / `fmul` / `fdiv` / `fadd` in the register (control word 0x27F, 53-bit mantissa) with a single `fstp`
+/// to `f32`: evaluated in `f64`, rounded once (REFERENCE-2026-10-31-HUMAN-DRIFT.md).
+fn plane_height_x87(q: Vec3, n: Vec3, x: f32, z: f32) -> f32 {
+    let (dx, dz) = (f64::from(x) - f64::from(q.x), f64::from(z) - f64::from(q.z));
+    ((-(dx * f64::from(n.x)) - dz * f64::from(n.z)) / f64::from(n.y) + f64::from(q.y)) as f32
 }
 
 /// A patch's centre height, the key `findPatch` 0x473240 sorts by: the triangle's vtable +4
@@ -541,6 +565,41 @@ impl TriangleGrid {
         best.map(|(_, w, h)| (w, h))
     }
 
+    /// The ground colour a car is lit by, `0x4746A0`: the car's tracker copied (12 dwords, 0x4746A7…0x4746B2), `updateZone(pos, 1)`
+    /// 0x474060 on the copy — so the patch is [`Self::find_patch`]'s: a **drivable** patch (`word & 0xF`, 0x4732CC) whose plan
+    /// contains the point, the centre height nearest `p.y` — then 0x474700 on its vertex colour words (`vt+0x28`), blended
+    /// barycentrically in the x-z plane at the point (0x474610, 0x48A060), each channel clamped to 1. `None` with no patch, where
+    /// 0x474700 answers its white default (`[ebp−0x48…−0x3C] = 1.0`, the `je 0x474A5C` at 0x47472A).
+    ///
+    /// A road decal laid over the road with a flags word of no surface nibble — the finish line's chequered `fini` strip (word
+    /// 0x0000 over `rda1`'s 0xC001 on alps) — is never the tracker's patch, so it never lights the car. *(Until 2026-11-13 the port
+    /// lit the car by the topmost triangle a ray met, [`Self::ground`]: the white strip made the car flash brighter while it
+    /// crossed the finish line.)*
+    ///
+    /// Same MEDIUM as [`Self::find_patch`]: a quad is its two triangles, and the tracker copy's cached patch (`keep`) is not
+    /// carried — the nearest is taken every time.
+    pub fn patch_color(&self, p: Vec3) -> Option<[f32; 4]> {
+        // `findPatch` 0x473240: the strict `<` keeps the first of equals
+        let mut best: Option<(f32, &Triangle)> = None;
+        for (t, _) in self.patches_at(p) {
+            let d = (patch_centre_y(t) - p.y).abs();
+            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, t));
+            }
+        }
+        let (_, t) = best?;
+        // barycentric weights of the point's plan in the triangle's
+        let area = |a: Vec3, b: Vec3, c: Vec3| (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+        let full = area(t.a, t.b, t.c);
+        if full == 0.0 {
+            return None;
+        }
+        let (wa, wb) = (area(p, t.b, t.c) / full, area(t.a, p, t.c) / full);
+        let wc = 1.0 - wa - wb;
+        let ch = |k: usize| ((t.colors[0][k] as f32 * wa + t.colors[1][k] as f32 * wb + t.colors[2][k] as f32 * wc) / 255.0).min(1.0);
+        Some([ch(0), ch(1), ch(2), ch(3)])
+    }
+
     /// Every patch of the point's cell with a surface nibble (`word & 0xF`) whose plan contains
     /// the point, with its plane height there — the list 0x473650 builds (its radius only picks
     /// the cells, 0x484630; the footprint test vt+0xC and the nibble 0x473705 pick the patches) and
@@ -639,6 +698,22 @@ mod tests {
         assert!(g.ground(50.0, 10.0, 50.0, 20.0).is_none());
     }
 
+    /// 0x485F90: a triangle patch flatter than `[0x5B3E0C]` (0.9999) reports `n.y = 0.9999`, not unit.
+    #[test]
+    fn a_flat_triangle_patch_normal_is_capped_at_0_9999() {
+        let g = TriangleGrid::build(quad(1.5), 5.0);
+        let mut t = PatchTracker::default();
+        t.update_zone(&g, Vec3::new(0.5, 1.5, -3.0));
+        assert_eq!(t.normal.y.to_bits(), 0x3F7F_F972);
+        assert!(t.normal.x == 0.0 && t.normal.z == 0.0);
+        // a 10 % slope is under the cap and stays normalised
+        let (a, b, c) = (Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 2.0, -10.0), Vec3::new(10.0, 2.0, 10.0));
+        let g = TriangleGrid::build(vec![Triangle::new(a, b, c, 7)], 5.0);
+        let mut t = PatchTracker::default();
+        t.update_zone(&g, Vec3::new(5.0, 1.0, -5.0));
+        assert!((t.normal.length() - 1.0).abs() < 1e-6);
+    }
+
     #[test]
     fn picks_nearest_surface() {
         let mut t = quad(0.0);
@@ -668,6 +743,37 @@ mod tests {
         assert_eq!(g.find_patch(Vec3::new(30.0, 0.0, 30.0)), 0, "off the patches");
     }
 
+    /// 0x4746A0: the car's ground colour is the drivable patch's (`word & 0xF`), interpolated in plan — a decal 10 cm over the
+    /// road with no surface nibble (the finish line's `fini`, word 0) is not it, though a ray down meets it first; off every
+    /// patch, `None` (0x474700's white).
+    #[test]
+    fn the_ground_colour_skips_a_decal_without_a_surface_nibble() {
+        let mut t: Vec<Triangle> = quad(0.0)
+            .into_iter()
+            .map(|mut q| {
+                q.colors = [[152, 112, 128, 255], [152, 112, 128, 255], [152, 112, 128, 255]];
+                q
+            })
+            .collect();
+        t.extend(quad(0.1).into_iter().map(|mut q| {
+            q.surface = 0;
+            q.colors = [[248; 4]; 3];
+            q
+        }));
+        let g = TriangleGrid::build(t, 5.0);
+        let p = Vec3::new(1.0, 0.5, 2.0);
+        assert_eq!(g.ground(p.x, p.y + 2.0, p.z, 20.0).unwrap().color[0], 248.0 / 255.0, "the ray meets the decal");
+        let c = g.patch_color(p).unwrap();
+        assert!((c[0] - 152.0 / 255.0).abs() < 1e-6 && (c[1] - 112.0 / 255.0).abs() < 1e-6 && (c[2] - 128.0 / 255.0).abs() < 1e-6);
+        assert!(g.patch_color(Vec3::new(30.0, 0.0, 30.0)).is_none());
+        // the blend is the plan barycentric one: a vertex's own colour at the vertex
+        let mut q = quad(0.0);
+        q[0].colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let g = TriangleGrid::build(q, 5.0);
+        let at_b = g.patch_color(Vec3::new(10.0, 0.0, -10.0)).unwrap();
+        assert_eq!((at_b[0], at_b[1], at_b[2]), (0.0, 1.0, 0.0));
+    }
+
     /// 0x474060 + 0x499520: the plane point is the patch centre `(2a + b + c)/4`, kept while the
     /// cached patch still holds the point and kept again when the point leaves every patch.
     #[test]
@@ -678,7 +784,8 @@ mod tests {
         // the first triangle (a, b, c) = (−10,−10), (10,−10), (10,10): centre (−10+10+10−10)/4 …
         assert!(t.changed && t.word == 7);
         assert_eq!(t.plane_point, Vec3::new(0.0, 1.5, -5.0));
-        assert_eq!(t.plane_normal, Vec3::Y);
+        // a flat patch's normal is capped at n.y = 0.9999 (0x486010 / [0x5B3E0C]), not (0, 1, 0)
+        assert_eq!(t.plane_normal, Vec3::new(0.0, TRI_NORMAL_Y_CAP, 0.0));
         // still inside the same triangle: nothing changes
         t.track(&g, Vec3::new(6.0, 2.0, -4.0));
         assert!(!t.changed);

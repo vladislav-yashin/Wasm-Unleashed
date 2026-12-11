@@ -13,7 +13,7 @@ Use Rust stable >= 1.95, Python >= 3.11 and Node >= 22 for the JS tests.
 
 ```sh
 rustup target add wasm32-unknown-unknown --toolchain stable
-cargo +stable install wasm-bindgen-cli --version 0.2.129 --locked
+cargo +stable install wasm-bindgen-cli --version 0.2.130 --locked
 python3 tools/web/build.py
 # The target stages GameData, FEData, root configuration and derives the movie
 # tables. It validates the installation's executables and uses the first

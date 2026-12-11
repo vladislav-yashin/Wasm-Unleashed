@@ -15,7 +15,7 @@ impl App {
     /// pulled to the main near plane, so the glints sat beside the car and flew with it.)*
     /// The streaks' meshes hold world positions, the same in both passes, so the mirror rewrites the
     /// pool with what the main pass wrote and only the entries' bias differs.
-    /// `main` also sets the alpha-test state the weather draw inherits (`particles_left_ref_one`)
+    /// `main` also sets the alpha-test state the weather draw inherits (`weather_alpha_ref_one`)
     /// — the weather draw is the main view's alone.
     pub(crate) fn effect_items(&mut self, fwd: Vec3, right: Vec3, up: Vec3, draws: &[Option<nfs_game::world::ArticleDraw>], main: bool, out: &mut Vec<nfs_renderer::DrawItem>) {
         out.clear();
@@ -33,6 +33,7 @@ impl App {
             // Then the cars' sets (0x43F6E0 at 0x468B6F, after 0x455260): the same draw, `d²`
             // the car's from its last drive
             let mut sprites = p.sprites();
+            let n_track = sprites.len(); // ENHANCEMENT E18: past this index the sprites are the cars' (smoke, dust, spray)
             let mut streaks = Vec::new();
             if let Some(fx) = self.car_effects.as_ref() {
                 let (sp, st) = fx.draw(|k| self.effect_car_position(k));
@@ -45,13 +46,45 @@ impl App {
             // 0x454844) alike, all under `GREATER 1` — and nothing after it in the scene draw
             // puts 10 back but the sun's pass (0x45D249): what the weather's draw inherits
             if main {
-                self.particles_left_ref_one = p.any_particles() || self.car_effects.as_ref().is_some_and(|fx| fx.any_particles());
+                self.weather_alpha_ref_one = p.any_particles() || self.car_effects.as_ref().is_some_and(|fx| fx.any_particles());
             }
-            self.streak_items(out, &streaks);
+            self.streak_items(out, &streaks, main);
             let z_near = self.camera.near;
             let far = self.view_far;
-            for sp in sprites {
-                let Some(&(mesh, material)) = self.track_particle_sprites.get(&(sp.material.clone(), sp.blend)) else { continue };
+            // ENHANCEMENT E26: how many extra, larger and fainter copies of each wet-road spray puff are drawn (render only: the
+            // particle system is not touched, the copies exist only in this frame's draw list). On wet tarmac every wheel
+            // particle is kind 6 (`wheel_input`: wet && surface 1), grey 0x595959; the copies are only for the main view
+            let spray_dups = if main && self.enh.is_on(nfs_renderer::E26) && self.weather_strengths().1 > 0.05 { self.enh.level(nfs_renderer::E26).min(2) as usize } else { 0 };
+            for (i, sp) in sprites.into_iter().enumerate() {
+                if spray_dups > 0 && i >= n_track && sp.blend == 0 && sp.argb & 0xFF_FFFF == 0x59_5959 {
+                    let Some(&(mesh, material)) = self.draws.track_particle_sprites.get(&(sp.material.clone(), sp.blend)) else { continue };
+                    for k in 0..spray_dups {
+                        // a fixed jitter from the puff's own place (no random state): the copies fan out sideways and up
+                        let h = ((sp.position.x * 12.9898 + sp.position.z * 78.233 + k as f32 * 37.7).sin() * 43758.547).fract();
+                        let h2 = ((sp.position.z * 12.9898 + sp.position.x * 78.233 + k as f32 * 11.3).sin() * 43758.547).fract();
+                        let size = sp.size * (1.45 + 0.35 * k as f32);
+                        let pos = sp.position + right * ((h - 0.5) * sp.size * 0.9) + Vec3::Y * (h2.abs() * sp.size * 0.5);
+                        let (s, c) = sp.degrees.to_radians().sin_cos();
+                        let (r, u) = (right * c + up * s, up * c - right * s);
+                        let m = Mat4::from_cols((r * size).extend(0.0), (u * size).extend(0.0), right.cross(up).extend(0.0), pos.extend(1.0));
+                        let a = sp.argb;
+                        let tint = [((a >> 16) & 0xFF) as f32 / 255.0 * 1.15, ((a >> 8) & 0xFF) as f32 / 255.0 * 1.15, ((a & 0xFF) as f32 / 255.0 * 1.2).min(1.0)];
+                        let d2 = sp.sqd.max(1e-6);
+                        let bias = ((sp.zbias as f64 * (far * z_near / (far - z_near)) as f64 / d2 as f64) as f32).round_ties_even();
+                        out.push(nfs_renderer::DrawItem {
+                            light: tint,
+                            alpha: (a >> 24) as f32 / 255.0 * 0.45,
+                            layer_light: Some(unlit(tint)),
+                            alpha_test: true,
+                            alpha_ref: 1,
+                            depth_bias: bias as i32,
+                            soft: (size * 0.25).clamp(0.2, 0.6),
+                            particle: nfs_renderer::PARTICLE_LIT,
+                            ..nfs_renderer::DrawItem::new(mesh, material, m)
+                        });
+                    }
+                }
+                let Some(&(mesh, material)) = self.draws.track_particle_sprites.get(&(sp.material.clone(), sp.blend)) else { continue };
                 let (s, c) = sp.degrees.to_radians().sin_cos();
                 let (r, u) = (right * c + up * s, up * c - right * s);
                 let d2 = sp.sqd.max(1e-6);
@@ -69,6 +102,10 @@ impl App {
                     alpha_test: true,
                     alpha_ref: 1,
                     depth_bias: bias as i32,
+                    // ENHANCEMENT E12 (read only with the switch on): a puff fades over a quarter of its size, 0.2..0.5 m
+                    soft: (size * 0.25).clamp(0.2, 0.5),
+                    // ENHANCEMENT E18: a car's plain-alpha puff (smoke, dust, spray) is lit by the sun; the additive / darkening ones are left
+                    particle: if main && i >= n_track && sp.blend == 0 { nfs_renderer::PARTICLE_LIT } else { 0 },
                     ..nfs_renderer::DrawItem::new(mesh, material, m)
                 });
             }
@@ -80,8 +117,8 @@ impl App {
     /// untextured, unlit, under the definition's blend, with the draw's depth bias `round(zbias ·
     /// cam[+0xC] / d²)` (0x45446B…0x454491, as the billboards') on `DrawItem::depth_bias`; one
     /// draw per system (a run of equal blend, bias and `d²`), `STREAK_CAP` triangles each.
-    fn streak_items(&mut self, out: &mut Vec<nfs_renderer::DrawItem>, streaks: &[nfs_game::track_particles::Streak]) {
-        let Some((pool, materials)) = self.streak_draw.as_ref() else { return };
+    fn streak_items(&mut self, out: &mut Vec<nfs_renderer::DrawItem>, streaks: &[nfs_game::track_particles::Streak], main: bool) {
+        let Some((pool, materials)) = self.draws.streak_draw.as_ref() else { return };
         let Some(r) = self.renderer.as_mut() else { return };
         let z_near = self.camera.near;
         let far = self.view_far;
@@ -111,6 +148,8 @@ impl App {
                     depth_bias: bias as i32,
                     alpha_test: true,
                     alpha_ref: 1,
+                    soft: 0.3, // ENHANCEMENT E12
+                    particle: if main { nfs_renderer::PARTICLE_SPARK } else { 0 }, // ENHANCEMENT E18: the cars' sparks only (flag 4)
                     ..nfs_renderer::DrawItem::new(mesh, materials[(s.blend as usize).min(2)], Mat4::IDENTITY)
                 });
             }
@@ -126,7 +165,7 @@ impl App {
     /// the origin, 0x466220 / 0x466280) — additive, unlit, no depth writes, the view's depth test,
     /// no bias, and the alpha test the scene draw left (below).
     pub(crate) fn weather_items(&mut self) {
-        if self.weather.is_none() {
+        if self.ambient.weather.is_none() {
             return;
         }
         let frozen = self.weather_frozen();
@@ -134,7 +173,7 @@ impl App {
         let fwd = (self.camera.target - self.camera.position).normalize_or_zero();
         let view = nfs_game::weather::View::new(self.camera.position, fwd, self.camera.up);
         let tick = self.tick as u32;
-        let (Some(w), Some(p)) = (self.weather.as_mut(), self.track_particles.as_mut()) else { return };
+        let (Some(w), Some(p)) = (self.ambient.weather.as_mut(), self.track_particles.as_mut()) else { return };
         w.frame(tick, snow, rain, view, frozen, p.rng_mut(), &mut self.fe_rng);
         if !w.visible() {
             return;
@@ -148,10 +187,10 @@ impl App {
         // 0x454430's own gate, the system's particle count `+0x20` (`any_particles`; until
         // 2026-09-30 "had a sprite or a streak", which misses a system whose sprites are off).
         let sun_on = self.track.sky_bin.as_ref().is_some_and(|b| b.sun_active());
-        let alpha_ref = if !sun_on && self.particles_left_ref_one { 1 } else { 10 };
+        let alpha_ref = if !sun_on && self.weather_alpha_ref_one { 1 } else { 10 };
         let Some(r) = self.renderer.as_mut() else { return };
         for (k, e) in [(1, &w.rain), (0, &w.snow)] {
-            let Some((mesh, material)) = self.weather_draws[k] else { continue };
+            let Some((mesh, material)) = self.draws.weather_draws[k] else { continue };
             let tris = e.triangles();
             if tris.is_empty() {
                 continue;
@@ -170,6 +209,8 @@ impl App {
                 main_view_only: true,
                 alpha_test: true,
                 alpha_ref,
+                soft: 0.3, // ENHANCEMENT E12
+                particle: if k == 0 { nfs_renderer::PARTICLE_LIT_WORLD } else { 0 }, // ENHANCEMENT E18: snow only
                 ..nfs_renderer::DrawItem::new(mesh, material, Mat4::IDENTITY)
             });
         }
@@ -179,14 +220,14 @@ impl App {
     /// page on screen) outside a replay (`[0x5E99F4] < 2`).
     pub(crate) fn weather_frozen(&self) -> bool {
         let replaying = self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted));
-        let page_up = self.results.is_some() && self.result_pages().get(self.pages.page as usize).is_some();
+        let page_up = self.results.is_some() && self.result_pages().get(self.hud_state.pages.page as usize).is_some();
         (self.billboard_key != 0 || page_up) && !replaying
     }
 
     /// The player's car's `Wndo` corners as 0x43A490 hands them on: the loader 0x442200 appends
     /// every record the body style admits (the `BndP` filter, `carinfo[0x56C + 4·slot] == value`)
     /// at `car+0x280`, × 0.4 for `.TINYCAR`, no `y` shift; the first four, model frame, `w = 1`.
-    fn windscreen_quad(&self) -> Option<[Vec3; 4]> {
+    pub(super) fn windscreen_quad(&self) -> Option<[Vec3; 4]> {
         let recs = self.car.crp.window_points(&self.car.crp_data).ok()?;
         let style = nfs_assets::car::CarStyle::from_tpg(&self.car.tpg, self.car.style_index + 1);
         let scale = if self.cheat_bits & CHEAT_TINY != 0 { 0.4 } else { 1.0 };
@@ -219,8 +260,8 @@ impl App {
         if self.camera_view() != 1 || self.vehicle.is_none() {
             return;
         }
-        let Some((mesh, material)) = self.splat_draw else { return };
-        let Some(w) = self.weather.as_ref() else { return };
+        let Some((mesh, material)) = self.draws.splat_draw else { return };
+        let Some(w) = self.ambient.weather.as_ref() else { return };
         if w.splat.count() == 0 {
             return;
         }
@@ -231,7 +272,7 @@ impl App {
         } else {
             None
         };
-        let Some(w) = self.weather.as_mut() else { return };
+        let Some(w) = self.ambient.weather.as_mut() else { return };
         if let Some(q) = quad {
             w.splat.attach(q);
         }
@@ -301,7 +342,7 @@ impl App {
         // *(until 2026-09-30 it read the quad's 2 m, ≤ 2 % of the fog mix)*.
         let ahead = if cam.near < 1.0 { 1.0 } else { cam.near * 2.0 };
         let centre = cam.position + pt.rel * (ahead / pt.depth);
-        self.flare_quads(&mut out, cam, aspect, view, FlareQuad { def, at: (pt.px, pt.py), centre, ahead, scale: 1.0, sprites: &self.sun_sprites, overlay: false });
+        self.flare_quads(&mut out, cam, aspect, view, FlareQuad { def, at: (pt.px, pt.py), centre, ahead, scale: 1.0, sprites: &self.draws.sun_sprites, overlay: false });
         out
     }
 
@@ -309,7 +350,7 @@ impl App {
     /// record has a texture.
     fn sun_def(&self) -> Option<&nfs_formats::flare::FlareDef> {
         self.track.sky_bin.as_ref().filter(|b| b.sun_active())?;
-        self.flare_defs.iter().find(|d| d.id == SUN_FLARE && d.textures.iter().any(|t| t.is_some()))
+        self.ambient.flare_defs.iter().find(|d| d.id == SUN_FLARE && d.textures.iter().any(|t| t.is_some()))
     }
 
     /// The view's basis as the flare quads lay it: forward, right (the data's frame is left-handed:
@@ -391,7 +432,7 @@ impl App {
         });
         let (virt_w, virt_h) = nfs_game::world::virtual_screen(w, h);
         let turns = if def.flags & 4 != 0 { ((px / 640.0 * w + py / 480.0 * h) as f64 * 0.000_694_444_444_444_444_5) as f32 } else { 0.0 };
-        let a = (turns as f64 * 6.28318452835083) as f32;
+        let a = (turns as f64 * nfs_math::portable::TWO_PI_IMAGE) as f32;
         let (sn, cs) = a.sin_cos();
         // `x' = x cos + y sin` with y down turns the quad's axes by the angle counter-clockwise
         let (r, u) = (right * cs + up * sn, up * cs - right * sn);
@@ -420,6 +461,12 @@ impl App {
                 // pass's own states)
                 alpha_test: overlay,
                 alpha_ref: 10,
+                // ENHANCEMENT E11: the sun's disc and the lens flare's layers of the MAIN view reach above
+                // white in the float scene (the renderer applies it only with E11 and E7 on); their alpha
+                // is already the original's probe scale, so the boost follows the occlusion test
+                // only the sun's own layers (sky pass), never the lens flare's ghosts (`overlay`): a
+                // saturated pink ghost has m = 1 in its red channel, so the boost made it a huge glowing disc
+                hdr_boost: if main && !overlay { SUN_HDR_BOOST } else { 1.0 },
                 ..nfs_renderer::DrawItem::new(mesh, material, m)
             });
         }
@@ -440,15 +487,17 @@ impl App {
     /// instance matrix and their walk entry (`TrackWorld::running_flares`); the blend is the state object's 1, additive (0x4514E7), and the
     /// depth bias is carried (below). MEDIUM: the row 0x451A57 dots is taken as the
     /// camera's forward and the turn's sense as the axis-angle build's (0x539BD0).
-    fn flare_items(&self, out: &mut Vec<nfs_renderer::DrawItem>, fwd: Vec3, right: Vec3, up: Vec3, draws: &[Option<nfs_game::world::ArticleDraw>]) {
+    pub(crate) fn flare_items(&self, out: &mut Vec<nfs_renderer::DrawItem>, fwd: Vec3, right: Vec3, up: Vec3, draws: &[Option<nfs_game::world::ArticleDraw>]) {
         let Some(w) = self.world.as_ref() else { return };
-        if self.flare_defs.is_empty() {
+        if self.ambient.flare_defs.is_empty() {
             return;
         }
         let tick = self.tick as u32;
         let cam = self.camera.position;
-        for f in &w.running_flares(draws) {
-            let Some(def) = self.flare_defs.iter().find(|d| d.id == f.id) else { continue };
+        let mut flares = self.scratch.flares.borrow_mut();
+        w.running_flares_into(draws, &mut flares);
+        for f in flares.iter() {
+            let Some(def) = self.ambient.flare_defs.iter().find(|d| d.id == f.id) else { continue };
             if !def.lit(f.phase, tick) {
                 continue;
             }
@@ -472,7 +521,7 @@ impl App {
             let pos = f.position;
             for k in 0..2 {
                 let Some(name) = def.textures[k].as_ref() else { continue };
-                let Some(&(mesh, material)) = self.flare_sprites.get(name) else { continue };
+                let Some(&(mesh, material)) = self.draws.flare_sprites.get(name) else { continue };
                 let size = def.sizes[k] * 0.1;
                 let argb = def.colours[k];
                 let m = Mat4::from_cols((r * size).extend(0.0), (u * size).extend(0.0), right.cross(up).extend(0.0), pos.extend(1.0));
@@ -573,6 +622,17 @@ impl App {
         self.weather_strengths_at(self.cam_slice.unwrap_or(0) as i32)
     }
 
+    /// The sky's field 5 (the rain wetness, track B) at `slice`, unclamped; `None` without a sky `.bin`.
+    pub(crate) fn track_wet_at(&self, slice: i32) -> Option<f32> {
+        let lap = self.slices.as_ref().map_or(0, |t| t.slices.len() as i32);
+        self.track.sky_bin.as_ref().map(|b| b.sample_track_b(5, slice, lap))
+    }
+
+    /// [`Self::track_wet_at`] at the camera's slice, unclamped; 0 with no sky `.bin` or no camera slice yet.
+    pub(crate) fn camera_wet(&self) -> f32 {
+        self.cam_slice.and_then(|s| self.track_wet_at(s as i32)).unwrap_or(0.0)
+    }
+
     /// The same two fields at `slice`. The pass's prime 0x459260 (0x4690AF) reads them at slice
     /// **0**: 0x4690A0 rebuilds the sky right before it (0x4690AA → 0x45DD00 → 0x45DBD0 with 1: the
     /// old manager deleted, a new one made by 0x45D800, whose `+0x50` starts at 0, 0x45D81D), and
@@ -595,6 +655,9 @@ impl App {
 /// (0x43D64D…0x43D7B1), the track flares one colour on all four corners (0x44F6E0) and the
 /// particles their ramp's (0x454430 → 0x44F6E0); no light term is computed for any of them — the
 /// port's sun-and-ambient term shaded each quad by its own orientation.
+/// ENHANCEMENT E11: how far above white the sun's full colour is drawn in the float scene.
+const SUN_HDR_BOOST: f32 = 2.0;
+
 /// The sun's `flare.dat` record: the FourCC `anus` as stored (0x460289 pushes `[0x5CF52C]` =
 /// 0x73756E61 to 0x452260), its layers `SUNA` and `BLUR`.
 /// The sun's screen point (0x460290): `(px, py)` in the view's 640 × 480 frame, the sun's offset

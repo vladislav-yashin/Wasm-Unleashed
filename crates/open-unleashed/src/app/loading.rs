@@ -3,6 +3,7 @@
 use crate::*;
 
 impl App {
+
     /// The sprites of 0x4DDA00(`step`)'s frame (`nfs_game::layout::loading`), the packs loaded
     /// on first use with `LANGUAGE` (`[0x657C84]`, `App::language`) choosing the caption.
     pub(crate) fn fe_loading_sprites(&mut self, step: u32) -> Vec<Sprite> {
@@ -94,7 +95,8 @@ impl App {
             return;
         }
         let (lw, lh) = self.hud_logical_on(r);
-        let sprites = self.race_loading_sprites(lw, lh);
+        let mut sprites = self.race_loading_sprites(lw, lh);
+        self.enh_ref_caption(lw as f32, lh as f32, &mut sprites);
         let scene = Scene { sprites, clear_color: [0.0, 0.0, 0.0, 1.0], ..Scene::default() };
         if let Err(e) = r.render(&scene, &self.camera) {
             tracing::error!(error = %e, "race loading screen render failed");

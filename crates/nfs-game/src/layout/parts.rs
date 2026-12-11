@@ -132,6 +132,16 @@ impl LayoutScreen {
         {
             return t.clone();
         }
+        // `NFS5.CAMERASELECT`'s tick **0x4BF410** writes its `mylabel` every frame: `sprintf("%d", Camera.<accessornum + 1> + 1)`
+        // (0x4BF453…0x4BF46C, the accessor `[this+0x144]` its bind 0x4BF2EA…0x4BF392 picked) into the part's text
+        // (0x4BF4CD…0x4BF534) — the **number of the picture in that slot**, not the slot's own number (not the
+        // block's `text`, the slot 1…4, which would never show the order).
+        if e.class == "NFS5.CAMERASELECT" && p.kind() == PartKind::Text {
+            let slot = self.attr_num(e, "accessornum").unwrap_or(0.0).max(0.0) as usize;
+            if let Some(v) = self.camera_list.get(slot) {
+                return (v + 1).to_string();
+            }
+        }
         match self.part_attr(e, p, "text") {
             Some(v) => splice(v),
             None => "Hello, World!".to_string(),
@@ -528,6 +538,8 @@ impl LayoutScreen {
                         _ => continue,
                     }
                 }
+                // `NFS5.CAMERASELECT`'s label is the tick's number (0x4BF410, `part_text`), not the block's `text`
+                nfs_formats::ctr::PartKind::Text if e.class == "NFS5.CAMERASELECT" => self.part_text(e, p, 0),
                 nfs_formats::ctr::PartKind::Text => match self.part_ref(e, p, "text").filter(|t| !t.is_empty()) {
                     Some(t) => t,
                     None => continue,
@@ -650,6 +662,11 @@ impl LayoutScreen {
             };
             let at = |key: &str| self.part_attr(e, p, key).and_then(|v| self.ev_pair(e, v, 0));
             let (px, py) = at("pos").unwrap_or((0, 0));
+            // `NFS5.BOTTOMBARBUTTON`'s icon: template term 0, field term added (below)
+            let py = match e.class == "NFS5.BOTTOMBARBUTTON" && name == "picture" {
+                true => self.attr_num(e, "picoffy").unwrap_or(0.0) as i32,
+                false => py,
+            };
             let (px, py) = (px as f64, py as f64);
             // No size: a `SHAPE` part is always drawn at its **art's** size. `FEShapePart`'s load
             // (vtable 0x5B6E64 slot 8, **0x4E6AA0**) fetches the entry (0x4D7A10 at 0x4E6EBE) and
@@ -658,18 +675,20 @@ impl LayoutScreen {
             // 0x4D9AF0, which reads the same two fields for the quad's extent (0x4D9B04, 0x4D9B0E).
             // The only `SHAPE` parts that write a `size.value` are `CarSettingSlider.ctr`'s three
             // knobs, `6,11` — which is the art (`weeicons.fsh` 8, 34, 35 are 6×11).
-            // **`data.picoffy`** — `NFS5.BOTTOMBARBUTTON`'s own draw, 0x4C9B30, adds it to the
-            // `picture` part's y and nothing else: `[this+0x1D4]` (the bind at 0x4C9639) plus the
-            // part's own `pos.y` from `0x4E7060([this+0x178])` plus the widget's y, all three at
-            // 0x4C9BDE…0x4C9BED, with the x left alone (0x4C9BFD). Three of `bottombar.lay`'s four
-            // buttons — back, options and exit, the three with an icon — carry **6**; the other
-            // nineteen shipped bar buttons carry 0. §4.80.
-            let py = py
-                + if name == "picture" && e.class == "NFS5.BOTTOMBARBUTTON" {
-                    self.attr_num(e, "picoffy").unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+            // **`data.picoffy` is counted once, and it is the field.** `NFS5.BOTTOMBARBUTTON`'s
+            // draw 0x4C9B30 places the `picture` part at the widget's y + the part's `pos.y`
+            // (`0x4E7060([this+0x178])` → `[part+0x5C]`, `ebp` at 0x4C9BB7) + `[this+0x1D4]`
+            // (`data.picoffy`, the INUSE activate 0x4C9639) — 0x4C9BDE…0x4C9BED. A live read at
+            // 0x4C9BDE in the original (`RE/notes/REFERENCE-2026-11-17-ISS4.md` row 9) gives, for
+            // all four `bottombar.lay` buttons, `ebp` = **0**, and `[esi+0x1D4]` = 6 on the three
+            // icon buttons (posy 452) and 0 on RACE (posy 456): the
+            // template's `pos.value=0,data.picoffy` reads 0 there and the field carries the
+            // offset. So the port takes the template term as 0 and adds the field — the icons
+            // at posy + 6, the original's stills (`RE/reference/2026-09-28/
+            // cmp_p11_factorydriver.jpg`: back arrow's red rows 2…17 at screen rows 461…474, a
+            // 458 top = 452 + 6). Why the template's expression is 0 at runtime is not traced
+            // (read statically, the dictionary holds the `.lay`'s 6: `controls.md` §4.80); the
+            // read settles the value for every shipped button — the other 19 carry `picoffy=0`.
             // `flip` is the part's own attribute — `Graphic Tab Button.ctr` writes
             // `flip.value=data.flipit`, so the widget's `flipit` mirrors the tab's art
             let flip = self
@@ -677,7 +696,8 @@ impl LayoutScreen {
                 .map(|v| self.ev(e, v, 0))
                 .filter(|n| *n >= 0)
                 .map(|n| n as i64)
-                .unwrap_or_else(|| e.int("flip").unwrap_or(0).max(0));
+                // the widget's own `flip`, as bits (0x4D9C79 / 0x4D9CA8 test `& 1` / `& 2`): −1 is both
+                .unwrap_or_else(|| e.int("flip").unwrap_or(0));
             out.push((px as f32, py as f32, file.to_string(), index, flip));
         }
         out

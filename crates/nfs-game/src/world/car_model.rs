@@ -2,6 +2,12 @@
 
 use super::*;
 
+mod live;
+pub use live::*;
+
+mod morph;
+use morph::*;
+
 /// GPU-resident car model at one LOD, split into body parts (with their pivots applied) and
 /// wheels (kept separate so they can spin/steer). Model space (RE/notes/car-model.md §3) is
 /// +Y up, −Z front, +X left; `MODEL_TO_BODY` rotates it into the physics body frame (+Z forward).
@@ -19,6 +25,14 @@ pub struct CarModel {
     /// back across the body's x, so under the mirrored view a car still reads the right way round
     /// (plates, the driver's side) — and slot 9 negates the steer channels 1 / 2 `.y` (0x438471).
     pub mirror: bool,
+    /// A front-end room model (`CarAssets::front_end_room`): its rotation channels are only the
+    /// ones its room writes (0x443F30). Slot 9 (0x438440) runs its race half — which, among
+    /// others, sets channel 5 from the steer and copies channels 1…4 into **18…21**
+    /// (0x438669…0x438726) — only while the front-end global `[0x65B928]` is clear (0x43845B
+    /// `jne 0x438751`), and the draw takes every channel from the model (0x43C98A…0x43C9B0,
+    /// 0x443F10(n)). So in a room channels 5 and 18…21 are read like any other, not from the
+    /// caller's steer / roll — the track room's `trackwall` turns `Panel1a` / `Panel2a` on 20 / 21.
+    pub front_end: bool,
     pub body: Vec<(MeshId, MaterialId, Mat4)>,
     /// Each material's `R3DLightLayer` parameters (`RE/notes/lighting.md` §6) — every shipped car
     /// material has them.
@@ -42,6 +56,12 @@ pub struct CarModel {
     /// never moves (`car-model.md`). `R3DCarLOD::draw` picks it at 0x43C98A and turns
     /// `channel_turns[n]` into `Rx·Ry·Rz` about the part's own origin.
     body_channel: Vec<u8>,
+    /// ENHANCEMENT E52 (FE-WALLSEAM): each `body` entry's stretch along its own height (1.0 for none; empty for every model but the
+    /// track room's `trackwall`), from [`wall_seam_stretch`]. Applied by the draw only while [`Self::seam_closed`].
+    seam_stretch: Vec<f32>,
+    /// ENHANCEMENT E52: close the seams between the picture wall's panels (the app sets it each frame from the switch; false = the
+    /// original's panels)
+    pub seam_closed: bool,
     /// The **draw order** of each `body` entry — its article's place in its LOD's part list after
     /// 0x43C1B0's sort. 0x43C1B0 lists a LOD's parts as `{article, lod, Base+70}` in file order and
     /// `std::sort`s them by the byte at `+8`, signed, `a < b` (0x43C35B → 0x43E710 / 0x43E910 /
@@ -116,6 +136,10 @@ pub struct CarModel {
     damage_shown: [f32; 10],
     /// the meshes 0x43E390 crushes: every part of an article with `Base+78 & 8` and a `dz` part
     deform: Vec<DeformPart>,
+    /// ENHANCEMENT ENH-LIVETEX: the E41 HD pages and the E42 refined meshes kept NEXT TO the originals above (the model's own ids are always
+    /// the original's, as master's; the renderer shows a twin while its switch is on), and how to load the car again for a live change
+    live: LiveTwins,
+    source: Option<std::sync::Arc<CarSource>>,
 }
 
 /// One mesh of a crushable part (0x43E390): its undamaged vertices (`vt#lod`), each vertex's crush
@@ -353,12 +377,75 @@ struct DriverAnim {
 
 /// One `{start, duration, from, to}` easer — the 16-byte record the original keeps per channel at
 /// `object+0x64 + 16n` (`car-model.md`), with the clock kept as elapsed rather than a start tick.
+///
+/// The original's clock here is **`GetTickCount`** (the thunk 0x53BFD0, called at 0x43894B, 0x438974,
+/// 0x4389ED, 0x438A0D, 0x438A50, 0x438A6E for the wing): `elapsed = GetTickCount() − start`, whole
+/// wall-clock milliseconds, no clamp, no pause — so `dt_ms` is the real time since the last frame in
+/// whole ms with the fraction carried (`open-unleashed` `fe_step_ms`), which sums to the same
+/// `elapsed` a millisecond counter read every frame gives.
 #[derive(Debug, Clone, Copy, Default)]
 struct ChannelEase {
     from: f32,
     to: f32,
     elapsed: u32,
     duration: u32,
+}
+
+impl ChannelEase {
+    /// Slot 9's wing easer (0x43892B…0x438AD1, `CarModel::update_animation`): advance, re-arm when
+    /// the speed gate holds and the travel is over, and answer animation 2's value.
+    fn wing_step(&mut self, dt_ms: u32, speed_mps: f32, len: f32) -> f32 {
+        let e = self;
+        if e.elapsed < e.duration {
+            e.elapsed = e.elapsed.saturating_add(dt_ms);
+        }
+        let want = if speed_mps > 22.222 {
+            Some(len)
+        } else if speed_mps < 13.889 {
+            Some(0.0)
+        } else {
+            None
+        };
+        if let Some(want) = want
+            && e.elapsed >= e.duration
+        {
+            // 0x438970…0x4389CC: the travel's current value becomes the new start
+            e.from = e.to;
+            e.to = want;
+            e.elapsed = 0;
+            e.duration = 2000;
+        }
+        if e.duration == 0 || e.elapsed >= e.duration {
+            e.to
+        } else {
+            e.from + (e.to - e.from) * (e.elapsed as f32 / e.duration as f32)
+        }
+    }
+
+    /// Slot 6's headlight easer (0x43950E…0x439620): a 1000 ms travel toward the lamp bit; the
+    /// ramp's value 0…1.
+    fn lamp_step(&mut self, dt_ms: u32, on: bool) -> f32 {
+        let e = self;
+        let want = if on { 1.0 } else { 0.0 };
+        if e.elapsed < e.duration {
+            e.elapsed = e.elapsed.saturating_add(dt_ms);
+        } else if e.to != want {
+            e.from = e.to;
+            e.to = want;
+            e.elapsed = 0;
+            e.duration = 1000;
+        }
+        let t = if e.duration == 0 { 1.0 } else { (e.elapsed as f32 / e.duration as f32).min(1.0) };
+        e.from + (e.to - e.from) * t
+    }
+}
+
+/// Channel 22 `.y`, the siren's glare (0x43872C…0x43874C): `TIMER_getTicks()` (0x53C2E0 → `[0x6B7C7C]`,
+/// the 128 Hz counter of the timer thread, `timing.md` §4 — it runs on through a pause) × `[0x5B273C]` =
+/// 1/128, a turn a second; `clock_ms` is the model's real-time clock in ms.
+fn siren_turn(clock_ms: u64) -> f32 {
+    let clock = (clock_ms * 128 / 1000) as u32;
+    (clock as f32 * 0.007_812_5).fract()
 }
 
 /// One float key out of a `.tpg` `[header]`, `default` when absent.
@@ -410,6 +497,50 @@ impl PartInfo {
         self.lod == pass.lod && self.mask & pass.mask & 0xF0 != 0 && if pass.flag { self.inside } else { !self.inside_only }
     }
 }
+
+/// ENHANCEMENT E52 (FE-WALLSEAM): how much longer each part of the track room's picture wall is drawn so that its panels meet.
+/// The wall's twelve prism panels (`Panel1a…12a`, rotation channels 20…31) sit at `tr` heights 0.2069…0.2076 apart while a face is
+/// 0.2065 high (`examples/wallseam.rs`: gaps 0.0004…0.0011), so the empty strip between two of them shows the dark box behind as a
+/// thin seam, more of them the bigger the window. Each panel gets the stretch (along its own height, about its own origin)
+/// `1 + e / half`, `e` = half the larger gap to its neighbours plus [`SEAM_HAIR`], so neighbours meet and overlap by a hair; the
+/// photo's mapping moves by under half a row of its 16. `body` is the model's parts, `channel` their rotation channels and `half`
+/// the largest `|y|` of each mesh; 1.0 for a part that is no panel.
+fn wall_seam_stretch(body: &[(MeshId, MaterialId, Mat4)], channel: &[u8], half: &[f32]) -> Vec<f32> {
+    let mut out = vec![1.0f32; body.len()];
+    // the panels' distinct heights `(ty, half)`, top first
+    let mut rows: Vec<(f32, f32)> = Vec::new();
+    for (i, part) in body.iter().enumerate() {
+        if !(20..=31).contains(&channel.get(i).copied().unwrap_or(0)) {
+            continue;
+        }
+        let (ty, h) = (part.2.w_axis.y, half.get(i).copied().unwrap_or(0.0));
+        match rows.iter_mut().find(|r| (r.0 - ty).abs() < 1e-4) {
+            Some(r) => r.1 = r.1.max(h),
+            None => rows.push((ty, h)),
+        }
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (i, part) in body.iter().enumerate() {
+        if !(20..=31).contains(&channel.get(i).copied().unwrap_or(0)) {
+            continue;
+        }
+        let Some(k) = rows.iter().position(|r| (r.0 - part.2.w_axis.y).abs() < 1e-4) else { continue };
+        let (ty, h) = rows[k];
+        if h <= 0.0 {
+            continue;
+        }
+        // the empty strip to the panel above (its bottom to this top) and below (this bottom to its top)
+        let up = if k > 0 { rows[k - 1].0 - rows[k - 1].1 - (ty + h) } else { 0.0 };
+        let down = rows.get(k + 1).map_or(0.0, |n| ty - h - (n.0 + n.1));
+        let e = up.max(down).max(0.0) / 2.0 + SEAM_HAIR;
+        out[i] = 1.0 + e / h;
+    }
+    out
+}
+
+/// ENHANCEMENT E52: how far (model units) a panel reaches past the middle of the gap, so the two neighbours overlap by twice this
+/// (0.0004, about a fifth of a pixel of the biggest wall in a 2560-wide window).
+const SEAM_HAIR: f32 = 0.0002;
 
 /// One `R3DCarLOD::draw` 0x43C830 call of the car draw **0x444E00**: the LOD object (`[R3DCar+0xB0]
 /// [lod − 1]`), the mask its parts' `Base+78` must meet and the flag argument.
@@ -740,6 +871,8 @@ struct CarParts {
     body: Vec<(MeshId, MaterialId, Mat4)>,
     body_channel: Vec<u8>,
     body_info: Vec<PartInfo>,
+    /// each `body` entry's mesh half height: the largest `|y|` of its vertices (ENHANCEMENT E52, [`wall_seam_stretch`])
+    body_half: Vec<f32>,
     /// each `body` entry's article index, for its place in the LOD list after the loop
     body_art: Vec<usize>,
     wheels: Vec<CarWheelModel>,
@@ -779,6 +912,7 @@ impl CarParts {
         keep_only(&mut self.body, &keep_body);
         keep_only(&mut self.body_channel, &keep_body);
         keep_only(&mut self.body_info, &keep_body);
+        keep_only(&mut self.body_half, &keep_body);
         keep_only(&mut self.body_art, &keep_body);
         keep_only(&mut self.wheels, &keep_wheel);
         keep_only(&mut self.wheel_art, &keep_wheel);
@@ -953,12 +1087,18 @@ struct MaterialCache<'a> {
     ids: HashMap<u16, MaterialId>,
     light: MaterialMap<nfs_formats::crp::LayerLight>,
     shadowed: MaterialSet,
+    /// ENHANCEMENT ENH-LIVELEAK: a twins-only build ([`LiveWant::twins_only`]) creates no material
+    twins_only: bool,
 }
 
 impl MaterialCache<'_> {
     fn get(&mut self, r: &mut Renderer, id: u16) -> MaterialId {
-        let Self { car, env, materials, page_tex, ids: mat_ids, light: material_light, shadowed } = self;
+        let Self { car, env, materials, page_tex, ids: mat_ids, light: material_light, shadowed, twins_only } = self;
 
+        if *twins_only {
+            // ENHANCEMENT ENH-LIVELEAK: no material of a twins-only build is ever drawn
+            return MaterialId::default();
+        }
         if let Some(m) = mat_ids.get(&id) {
             return *m;
         }
@@ -1011,7 +1151,11 @@ impl MaterialCache<'_> {
         // thrash.md` §6d.3): ≈ `b · 2^-15 · Z² / near` of view depth, 0.05 mm a unit at 0.5 m in
         // the driver view (near 0.15), 0.5 m at 50 m. (history: `game-history.md` §10.5)
         let depth_bias = if env.rs_bias { m.and_then(|m| m.rs).map_or(0, |rs| rs[4]) } else { 0 };
-        let mid = r.create_material(MaterialDesc { texture: page.map(|p| p.0), alpha_blend: blend, cull_back: cull, depth_test: true, env_texture: spec, env_mix: 1.0, env_variant: variant, sky_map: reflective, blend_pair, clamp: m.map_or([false; 2], |m| m.address.map(|a| a == 0)), lod_bias: m.map_or(0.0, |m| m.lod_bias), device_states: true, view_cull: false, depth_bias, false_sort: false });
+        // ENHANCEMENT E8: the material class of the dynamic body reflection ([`e8_reflect`])
+        let mut reflect = m.map_or(nfs_renderer::Reflect::NONE, |m| e8_reflect(&m.render_method, m.reflection, m.rs));
+        // ENHANCEMENT E16: the cabin keeps the original's scalar ambient (the probe looks at the outside)
+        reflect.interior = m.is_some_and(|m| matches!(m.render_method.as_str(), "CarInt" | "CarIntShd"));
+        let mid = r.create_material(MaterialDesc { texture: page.map(|p| p.0), alpha_blend: blend, cull_back: cull, depth_test: true, env_texture: spec, env_mix: 1.0, env_variant: variant, sky_map: reflective, blend_pair, clamp: m.map_or([false; 2], |m| m.address.map(|a| a == 0)), lod_bias: m.map_or(0.0, |m| m.lod_bias), device_states: true, view_cull: false, depth_bias, false_sort: false, reflect });
         if let Some(l) = m.and_then(|m| m.light) {
             material_light.insert(mid, l);
         }
@@ -1033,6 +1177,53 @@ impl MaterialCache<'_> {
     }
 }
 
+/// ENHANCEMENT E8: a car material's class for the dynamic body reflection, read from the file's own data — the render
+/// method, the reflection strength the original keeps for its sphere-map pass (`mt+284`: 0.5 on the paint, 1.0 on the
+/// glass, 0 on `CarExtEnv` pieces that never reflect, such as the bumper insert of page 3) and the `Rs` block. `CarExtEnv` /
+/// `CarExtEnvNS` with a strength = paint (class 1), `CarWindow` = glass (class 2); the tyres and wheel faces (`CarWheel`),
+/// the interior (`CarInt`, incl. its glass page) and the trim (`CarExt` at bias 0) stay as they are
+/// (`RE/notes/ENHANCEMENTS.md` E8 table).
+///
+/// The decals: a `CarExt` **decal** — a material whose own `Rs` block pulls it toward the eye (Thrash 0x18, `rs[4]`
+/// −10 / −3, `thrash.md` §6d.3: the door handles, badges and small marks; 108 materials over the shipped cars) — is a
+/// sprite drawn over the body panel under it, at the panel's depth and normal, its alpha-0 texels showing the panel. The
+/// paint under it takes the clear coat, so the decal takes it too (class 1): without it the coat stopped at the sprite's
+/// rectangle and a body-coloured handle sat in an uncoated, darker and more saturated patch of the original's paint. The
+/// coat's ENH-GRILLE rule (`shader.wgsl`) still leaves the decal's near-black texels (rubber, openings) bare.
+pub(crate) fn e8_reflect(method: &str, reflection: f32, rs: Option<[i32; 6]>) -> nfs_renderer::Reflect {
+    use nfs_renderer::Reflect;
+    match method {
+        "CarExtEnv" | "CarExtEnvNS" if reflection > 0.0 => Reflect { class: Reflect::PAINT, strength: reflection, interior: false },
+        "CarWindow" if reflection > 0.0 => Reflect { class: Reflect::GLASS, strength: reflection, interior: false },
+        "CarExt" if rs.is_some_and(|rs| rs[4] < 0) => Reflect { class: Reflect::PAINT, strength: reflection, interior: false },
+        _ => Reflect::NONE,
+    }
+}
+
+#[cfg(test)]
+mod e8_tests {
+    use super::e8_reflect;
+    use nfs_renderer::Reflect;
+
+    /// ENHANCEMENT E8: the classes by the file's data — a `CarExt` decal (negative `Rs` bias: the 993's
+    /// door handle is `CarExt` bias −10) is coated like the paint under it; `CarExt` trim at bias 0, a `CarExtEnv` piece of
+    /// strength 0, the wheels and the cabin are not.
+    #[test]
+    fn decals_take_the_paints_coat() {
+        let rs = |b: i32| Some([1, 2, 0, 1, b, -1]);
+        assert_eq!(e8_reflect("CarExtEnv", 0.5, rs(0)).class, Reflect::PAINT);
+        assert_eq!(e8_reflect("CarExtEnvNS", 1.0, rs(-3)).class, Reflect::PAINT);
+        assert_eq!(e8_reflect("CarWindow", 1.0, rs(0)).class, Reflect::GLASS);
+        assert_eq!(e8_reflect("CarExt", 0.0, rs(-10)).class, Reflect::PAINT);
+        assert_eq!(e8_reflect("CarExt", 0.0, rs(-3)).class, Reflect::PAINT);
+        assert_eq!(e8_reflect("CarExt", 0.0, rs(0)), Reflect::NONE);
+        assert_eq!(e8_reflect("CarExt", 0.0, None), Reflect::NONE);
+        assert_eq!(e8_reflect("CarExtEnv", 0.0, rs(-3)), Reflect::NONE);
+        assert_eq!(e8_reflect("CarWheel", 0.0, rs(0)), Reflect::NONE);
+        assert_eq!(e8_reflect("CarInt", 0.0, rs(-3)), Reflect::NONE);
+    }
+}
+
 /// What the per-article loop of [`CarModel::upload_with_env`] collects.
 struct CarAccum {
     lists: CarParts,
@@ -1046,6 +1237,15 @@ struct CarAccum {
     half_track: f32,
     deform: Vec<DeformPart>,
     lod_lists: LodLists,
+    /// ENHANCEMENT E42: the level (0 off), the refined twins of the static parts (original, twin) and of the crushable ones (by
+    /// `deform`'s order), and the triangles before / after with the time they took
+    e42: u8,
+    round_static: Vec<(MeshId, MeshId)>,
+    round_deform: Vec<Option<DeformPart>>,
+    round_stats: (usize, usize, nfs_platform::time::Duration),
+    /// ENHANCEMENT ENH-LIVELEAK: a twins-only build uploads no original mesh; its parts are named by placeholders, counted here
+    twins_only: bool,
+    placeholder_n: u32,
 }
 
 impl Default for CarAccum {
@@ -1062,6 +1262,12 @@ impl Default for CarAccum {
             half_track: 0.7,
             deform: Vec::new(),
             lod_lists: LodLists::default(),
+            e42: 0,
+            round_static: Vec::new(),
+            round_deform: Vec::new(),
+            round_stats: (0, 0, nfs_platform::time::Duration::ZERO),
+            twins_only: false,
+            placeholder_n: 0,
         }
     }
 }
@@ -1074,7 +1280,7 @@ struct ArticleCtx<'a> {
     ty: u8,
     is_wheel: bool,
     anim: usize,
-    frame_geometry: Vec<nfs_formats::crp::ArticleGeometry>,
+    animated: bool,
     damage_geometry: Option<nfs_formats::crp::ArticleGeometry>,
 }
 
@@ -1113,15 +1319,9 @@ impl CarAccum {
             return Ok(());
         }
         let is_wheel = matches!(ty, 0x0D | 0x0E);
-        // an animated article's morph frames: each frame's geometry — 0x43C4FB probes `vt`
-        // part `frame·0x10 + index` until one is missing, and the count is the animation's
-        // length when it is the largest (0x43C54B…0x43C56F)
+        // an animated article's morph frames, read per LOD (`add_article_lod`)
         let anim = g.base.as_ref().map(|b| b.anim as usize).filter(|&n| n > 0 && n < ANIMS).unwrap_or(0);
-        let frame_geometry: Vec<nfs_formats::crp::ArticleGeometry> = if !is_wheel && anim != 0 {
-            (1u16..).map_while(|f| car.crp.article_geometry_frame(&car.crp_data, a, f).ok()).collect()
-        } else {
-            Vec::new()
-        };
+        let animated = !is_wheel && anim != 0;
         // 0x43E390 crushes the parts whose `Base+78` has bit 3 (0x43E3D8) from their
         // `vt#(0x8000|lod)` vectors by their `dz#lod` zones, into the buffer `*(part+0x40)`
         // points at. *(Settled 2026-09-27: a part that also morphs (the convertibles' roof,
@@ -1141,7 +1341,7 @@ impl CarAccum {
         // Every LOD the article has primitives in: the car draw 0x444E00 takes each pass from
         // its own LOD object (`CarPass`). (history: `game-history.md` §10.7)
         let lods: std::collections::BTreeSet<u8> = g.primitives.iter().map(|p| p.lod).filter(|l| (1..=7).contains(l)).collect();
-        let ctx = ArticleCtx { ai, a, g, ty, is_wheel, anim, frame_geometry, damage_geometry };
+        let ctx = ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry };
         for l in lods {
             self.add_article_lod(r, mats, car, lod, &ctx, l);
         }
@@ -1151,9 +1351,10 @@ impl CarAccum {
     /// One LOD of one article: its meshes uploaded, the morph / crush data, and the part filed as a
     /// wheel or a body part.
     fn add_article_lod(&mut self, r: &mut Renderer, mats: &mut MaterialCache, car: &CarAssets, lod: u8, c: &ArticleCtx, l: u8) {
-        let ArticleCtx { ai, a, g, ty, is_wheel, anim, frame_geometry, damage_geometry } = c;
-        let (ai, ty, is_wheel, anim) = (*ai, *ty, *is_wheel, *anim);
-        let Self { lists, skipped, min, max, morph, anim_length, wheel_radius, half_track, deform, .. } = self;
+        let ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry } = c;
+        let (ai, ty, is_wheel, anim, animated) = (*ai, *ty, *is_wheel, *anim, *animated);
+        let Self { lists, skipped, min, max, morph, anim_length, wheel_radius, half_track, deform, e42, round_static, round_deform, round_stats, twins_only, placeholder_n, .. } = self;
+        let (e42, twins_only) = (*e42, *twins_only);
 
         // 0x43C8F8: the part's `"tr"` + the LOD, **no fallback** — without one the part
         // is drawn in the car's own frame and the whole matrix block, the translation and
@@ -1171,13 +1372,24 @@ impl CarAccum {
             move_channel: if tr.is_some() { g.base.as_ref().map_or(-1, |b| b.move_channel) } else { -1 },
         };
         let rot_channel = if tr.is_some() { g.base.as_ref().map_or(0, |b| b.rot_channel) } else { 0 };
-        let roof_frames: Vec<Vec<MeshData>> = frame_geometry
-            .iter()
-            .map(|gf| {
-                let mut sk = 0;
-                article_meshes(gf, l, &mut sk).into_iter().map(|m| m.mesh).collect()
-            })
-            .collect();
+        // the morph frames of this LOD: 0x43C4FB probes the LOD part's own `vt` index, `frame·0x10 +
+        // lod`, from frame 1 until one is missing (0x43C502 `add edi, 0x10`, 0x43C517 / 0x43C523 the
+        // lookup, 0x43C52A the loop), and the count is the animation's length when it is the largest
+        // (0x43C54B…0x43C56F). Per LOD: a frame missing at one LOD does not end another's — `356_1`'s
+        // `DriverBody2` has no `vt` 0x22, so 8 frames at LOD 1 and 1 at LOD 2. *(Until ISS4-ARMS the
+        // frames were read for every LOD at once and stopped at the first gap anywhere: that body's lean
+        // and look-back, animation 6, had 1 frame of 8 at LOD 1 too.)*
+        let roof_frames: Vec<Vec<MeshData>> = if animated {
+            (1u16..)
+                .map_while(|f| car.crp.article_geometry_frame_lod(&car.crp_data, a, f, l).ok())
+                .map(|gf| {
+                    let mut sk = 0;
+                    article_meshes(&gf, l, &mut sk).into_iter().map(|m| m.mesh).collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !roof_frames.is_empty() {
             anim_length[anim] = anim_length[anim].max(roof_frames.len() as u32 + 1);
         }
@@ -1187,6 +1399,7 @@ impl CarAccum {
         let crush = damage_geometry.as_ref().and_then(|dg| crush_meshes(car, a, &g, dg, l));
         let mut parts = Vec::new();
         let mut part_channels: Vec<u8> = Vec::new();
+        let mut part_half: Vec<f32> = Vec::new();
         for (k, mm) in article_meshes(&g, l, skipped).into_iter().enumerate() {
             let mut mesh = mm.mesh;
             // the port's own measures (the model box, the tyre radius, the track) come
@@ -1207,8 +1420,58 @@ impl CarAccum {
                     }
                 }
             }
+            // the crush vectors and zones of this mesh, when it is a crushable part (their length is the source mesh's)
+            let mut crush_streams: Option<(Vec<[f32; 3]>, Vec<u8>)> = None;
+            if let Some((dm, zm)) = &crush
+                && let (Some(d), Some(z)) = (dm.get(k), zm.get(k))
+                && d.mesh.vertices.len() == mesh.vertices.len()
+                && z.mesh.vertices.len() == mesh.vertices.len()
+            {
+                crush_streams = Some((d.mesh.vertices.iter().map(|v| v.position).collect(), z.mesh.vertices.iter().map(|v| v.position[0] as u8).collect()));
+            }
+            // ENHANCEMENT E42 «скругление деталей»: a render-only copy of a round part, made AFTER the measurements above
+            // (the box, the tyre radius: the simulation reads the original), uploaded as the original's TWIN (ENH-LIVETEX: the
+            // original mesh is uploaded as master does and drawn while E42 is off). A wheel's circle is resampled
+            // (same UV, same radius), a mirror / lamp / exhaust / steering wheel gets PN triangles on its authored normals
+            // (`nfs_assets::round`). The crush vectors / zones follow by the same barycentric recipe. Off (level 0) this block
+            // does nothing: master's path.
+            let mut refined_twin: Option<(MeshData, Option<(Vec<[f32; 3]>, Vec<u8>)>)> = None;
+            let round = nfs_assets::round::params(e42);
+            if e42 > 0 && l <= round.max_lod && roof_frames.is_empty() {
+                if let Some(kind) = nfs_assets::round::part_kind(&g.name, is_wheel) {
+                    let started = nfs_platform::time::Instant::now();
+                    let refined = match kind {
+                        nfs_assets::round::Kind::Wheel => nfs_assets::round::refine_wheel(&mesh, round.wheel_min_segments, round.wheel_max_n),
+                        nfs_assets::round::Kind::Smooth => nfs_assets::round::refine_pn(&mesh, round.pn_n, round.crease_cos),
+                    };
+                    round_stats.2 += started.elapsed();
+                    if let Some((m, rs)) = refined {
+                        round_stats.0 += mesh.indices.len() / 3;
+                        round_stats.1 += m.indices.len() / 3;
+                        let rc = crush_streams.as_ref().map(|(d, z)| (rs.blend3(d), rs.nearest(z)));
+                        refined_twin = Some((m, rc));
+                    }
+                }
+            }
             let material = mats.get(r, mm.material);
-            let id = r.upload_mesh(&mesh);
+            // ENHANCEMENT ENH-LIVELEAK: a twins-only build names the original by a placeholder (the model it is for pairs by position)
+            let id = if twins_only {
+                *placeholder_n += 1;
+                MeshId::placeholder(*placeholder_n)
+            } else {
+                r.upload_mesh(&mesh)
+            };
+            let mut round_part: Option<DeformPart> = None;
+            if let Some((rm, rc)) = refined_twin {
+                let rid = r.upload_mesh(&rm);
+                if !twins_only {
+                    r.set_mesh_twin(id, Some(rid));
+                }
+                round_static.push((id, rid));
+                if let Some((delta, zone)) = rc {
+                    round_part = Some(DeformPart { mesh: rid, base: rm.vertices, indices: rm.indices, delta, zone });
+                }
+            }
             if !roof_frames.is_empty() {
                 let mut positions = vec![mm_positions(&mesh)];
                 for f in &roof_frames {
@@ -1219,21 +1482,13 @@ impl CarAccum {
                 }
                 morph[anim].push(MorphPart { mesh: id, scratch: mesh.vertices.clone(), seen: 0, frames: positions });
             }
-            if let Some((dm, zm)) = &crush
-                && let (Some(d), Some(z)) = (dm.get(k), zm.get(k))
-                && d.mesh.vertices.len() == mesh.vertices.len()
-                && z.mesh.vertices.len() == mesh.vertices.len()
-            {
-                deform.push(DeformPart {
-                    mesh: id,
-                    base: mesh.vertices.clone(),
-                    indices: mesh.indices.clone(),
-                    delta: d.mesh.vertices.iter().map(|v| v.position).collect(),
-                    zone: z.mesh.vertices.iter().map(|v| v.position[0] as u8).collect(),
-                });
+            if let Some((delta, zone)) = crush_streams {
+                deform.push(DeformPart { mesh: id, base: mesh.vertices.clone(), indices: mesh.indices.clone(), delta, zone });
+                round_deform.push(round_part);
             }
             parts.push((id, material, local));
             part_channels.push(rot_channel);
+            part_half.push(mesh.vertices.iter().fold(0.0f32, |m, v| m.max(v.position[1].abs())));
         }
         if parts.is_empty() {
             return;
@@ -1250,6 +1505,7 @@ impl CarAccum {
             lists.body_info.extend(std::iter::repeat_n(info, parts.len()));
             lists.body.extend(parts);
             lists.body_channel.extend(part_channels);
+            lists.body_half.extend(part_half);
         }
     }
 }
@@ -1257,6 +1513,29 @@ impl CarAccum {
 impl CarModel {
     pub fn upload(r: &mut Renderer, car: &CarAssets, paths: &nfs_assets::GamePaths, lod: u8, paint: impl Into<nfs_assets::car::Paint>) -> anyhow::Result<Self> {
         Self::upload_with_env(r, car, paths, lod, paint, CarUpload::default())
+    }
+
+    /// `opts`: the environment, the night flag, the race roof and the skid-pad context
+    /// ([`CarUpload`]).
+    pub fn upload_with_env(r: &mut Renderer, car: &CarAssets, paths: &nfs_assets::GamePaths, lod: u8, paint: impl Into<nfs_assets::car::Paint>, opts: CarUpload) -> anyhow::Result<Self> {
+        // ENHANCEMENT ENH-LIVETEX: the twins (E41 pages, E42 meshes) the switches ask for are built next to the originals
+        static NEXT_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let paint: nfs_assets::car::Paint = paint.into();
+        let want = LiveWant { e41: r.enhancements().level(nfs_renderer::E41), e42: r.enhancements().level(nfs_renderer::E42), twins_only: false };
+        let mut m = Self::upload_inner(r, car, paths, lod, paint, opts, want)?;
+        let CarUpload { env, night, race_roof, skidpad } = opts;
+        m.source = Some(std::sync::Arc::new(CarSource {
+            id: NEXT_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            recipe: car.recipe(),
+            room: car.front_end_room,
+            lod,
+            paint,
+            env,
+            night,
+            race_roof,
+            skidpad,
+        }));
+        Ok(m)
     }
 
     /// The model's `[styleN]` with what `R3DCar`'s load writes over it (0x437C09, slot 19's race /
@@ -1304,42 +1583,91 @@ impl CarModel {
         style
     }
 
-    /// `opts`: the environment, the night flag, the race roof and the skid-pad context
-    /// ([`CarUpload`]).
-    pub fn upload_with_env(r: &mut Renderer, car: &CarAssets, paths: &nfs_assets::GamePaths, lod: u8, paint: impl Into<nfs_assets::car::Paint>, opts: CarUpload) -> anyhow::Result<Self> {
+    /// ENHANCEMENT ENH-LIVETEX: master's `upload_with_env` with the twin levels `want` asks for (all 0 / `twins_only` false
+    /// with the switches off: master's path); a live sync (`sync_live`) calls it again for the twins alone.
+    fn upload_inner(r: &mut Renderer, car: &CarAssets, paths: &nfs_assets::GamePaths, lod: u8, paint: nfs_assets::car::Paint, opts: CarUpload, want: LiveWant) -> anyhow::Result<Self> {
         let CarUpload { env, night, race_roof, skidpad } = opts;
         let style = Self::model_style(car, night, race_roof, skidpad);
-        let paint: nfs_assets::car::Paint = paint.into();
         // `R3DCar+0xAA`, the exterior's HSV value `max(r, g, b)` (0x443CA0 from 0x443E18), which
         // picks the damage pack below (0x441FFD, 0x442080)
         let light_paint = paint.exterior.iter().copied().max().unwrap_or(0) > 0x50;
-        let pages = car.build_pages(paths, paint, &style)?;
-        let page_tex: Vec<(nfs_renderer::TextureId, bool)> = pages
-            .iter()
-            .map(|p| (r.upload_texture_mips(p.width, p.height, &[p.cache_rgba().into_owned()]), p.is_window || p.is_alpha))
-            .collect();
+        // ENHANCEMENT E41 / ENH-LIVETEX: «новые текстуры» — a race / garage car (not a front-end room, whose pages are written at pixel
+        // positions at run time) with a pack that has the car also gets the pack's pages as HD TWINS next to the
+        // original pages: the originals are uploaded as master does, a material shows the twin while E41 is on. The UVs are normalized, so the
+        // bigger page needs nothing else; the damage decals follow it (`scale_damage_patches`). Off: master's call, nothing extra.
+        let hd_pack = if !car.front_end_room { nfs_assets::hdpack::scale_of_level(want.e41).and_then(|_| nfs_assets::hdpack::HdPack::global(paths)) } else { None };
+        let (pages, hd_pages) = car.build_pages_hd(paths, paint, &style, hd_pack)?;
+        let hd_present: Vec<bool> = hd_pages.iter().map(|p| p.is_some()).collect();
+        // the original pages as the original's texture cache keeps them (8888 → 4444, `TexturePage::cache_rgba`,
+        // `thrash.md` §6d.9); the HD twins are the pack's own
+        // ENHANCEMENT E2: the page gets a generated mip chain (sampled at level 0 while E2 is
+        // off); blended pages average alpha, the rest keep the alpha test's coverage
+        // (`GREATER 10`, `thrash.md` §6d.4)
+        let page_alpha = |p: &nfs_assets::car::TexturePage| nfs_renderer::MipAlpha::for_texture(!(p.is_window || p.is_alpha));
+        // ENHANCEMENT ENH-LIVELEAK: a twins-only build uploads no original page (the model it is for has its own); the ids are placeholders
+        let twins_only = want.twins_only;
+        let page_tex: Vec<(nfs_renderer::TextureId, bool)> = pages.iter().map(|p| (if twins_only { nfs_renderer::TextureId::default() } else { r.upload_texture_generated(p.width, p.height, &p.cache_rgba(), page_alpha(p)) }, p.is_window || p.is_alpha)).collect();
+        // ENHANCEMENT ENH-LIVELEAK: the HD pages are uploaded as one batch (their mip chains are built on worker threads, the ids come back in
+        // the order given - the same ids the page-by-page upload took)
+        let hd_tex: Vec<Option<nfs_renderer::TextureId>> = {
+            let which: Vec<usize> = hd_pages.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect();
+            let items: Vec<(u32, u32, &[Vec<u8>], Option<nfs_renderer::MipAlpha>)> = which
+                .iter()
+                .map(|&i| {
+                    let p = hd_pages[i].as_ref().expect("listed");
+                    (p.width, p.height, std::slice::from_ref(&p.rgba), Some(page_alpha(p)))
+                })
+                .collect();
+            let ids = r.upload_textures_gen(&items);
+            let mut out: Vec<Option<nfs_renderer::TextureId>> = vec![None; hd_pages.len()];
+            for (&i, id) in which.iter().zip(ids) {
+                if !twins_only {
+                    r.set_texture_twin(page_tex[i].0, Some(id));
+                }
+                out[i] = Some(id);
+            }
+            out
+        };
         // the damage decals, `L` for a paint brighter than 0x50, `D` otherwise
         let damage_patches = nfs_assets::car::damage_patches(paths, &car.model, light_paint).unwrap_or_default();
+        // ENHANCEMENT E41: the decals of an HD page are taken to its scale (nothing when no page has an HD twin)
+        let hd_patches = match hd_pack {
+            Some(pack) if hd_present.iter().any(|&b| b) => Some(nfs_assets::car::scale_damage_patches(damage_patches.clone(), &car.model, light_paint, pack, &hd_present)),
+            _ => None,
+        };
+        if hd_present.iter().any(|&b| b) {
+            let hd_kib: usize = hd_pages.iter().flatten().map(|p| p.rgba.len()).sum::<usize>() >> 10;
+            let orig_kib: usize = pages.iter().zip(&hd_present).filter(|(_, h)| **h).map(|(p, _)| p.rgba.len()).sum::<usize>() >> 10;
+            tracing::info!(model = %car.model, pages = hd_present.iter().filter(|&&b| b).count(), of = hd_present.len(), scale = ?hd_pack.map(|p| p.scale()), hd_kib, original_kib_next_to_it = orig_kib, "car HD pages next to the originals (ENHANCEMENT E41)");
+        }
         let page_textures: Vec<nfs_renderer::TextureId> = page_tex.iter().map(|p| p.0).collect();
         let materials = car.crp.materials(&car.crp_data)?;
-        let mut mats = MaterialCache { car, env, materials, page_tex: &page_tex, ids: HashMap::new(), light: MaterialMap::default(), shadowed: MaterialSet::default() };
+        let mut mats = MaterialCache { car, env, materials, page_tex: &page_tex, ids: HashMap::new(), light: MaterialMap::default(), shadowed: MaterialSet::default(), twins_only };
         let arts = car.crp.articles(&car.crp_data)?;
-        let mut acc = CarAccum::default();
+        // ENHANCEMENT E42: the level (0 off); ENHANCEMENT ENH-LIVELEAK: a twins-only build
+        let mut acc = CarAccum { e42: want.e42, twins_only, ..CarAccum::default() };
         for (ai, a) in arts.iter().enumerate() {
             acc.add_article(r, &mut mats, car, &style, lod, ai, a)?;
         }
-        let CarAccum { mut lists, skipped, min, max, lights, morph, anim_length, wheel_radius, half_track, deform, mut lod_lists } = acc;
+        let CarAccum { mut lists, skipped, min, max, lights, morph, anim_length, wheel_radius, half_track, deform, mut lod_lists, e42, round_static, round_deform, round_stats, .. } = acc;
         let MaterialCache { light: material_light, shadowed, .. } = mats;
         let (body_order, unlisted) = lists.order(&mut lod_lists.list);
+        let seam_stretch = if car.front_end_room && car.model.eq_ignore_ascii_case("trackwall") { wall_seam_stretch(&lists.body, &lists.body_channel, &lists.body_half) } else { Vec::new() };
         let CarParts { body, body_channel, body_info, wheels, .. } = lists;
+        if e42 > 0 {
+            tracing::info!(level = e42, tris_before = round_stats.0, tris_after = round_stats.1, ms = round_stats.2.as_secs_f32() * 1000.0, "round parts refined (ENHANCEMENT E42)");
+        }
         tracing::info!(unlisted, "car part order");
         tracing::info!(body_parts = body.len(), wheels = wheels.len(), lights = lights.len(), roof_parts = morph[1].len(), roof_length = anim_length[1], anims = ?anim_length, skipped, pages = pages.len(), wheel_radius, half_track, "car uploaded");
         tracing::info!(patches = damage_patches.len(), night, "damage decals");
         Ok(Self {
             scale: 1.0,
             mirror: false,
+            front_end: car.front_end_room,
             body,
             body_channel,
+            seam_stretch,
+            seam_closed: false,
             body_order,
             body_info,
             lod_parts: lod_lists.parts,
@@ -1387,6 +1715,32 @@ impl CarModel {
             page_textures,
             damage_shown: [0.0; 10],
             deform,
+            live: LiveTwins {
+                hd_tried: nfs_assets::hdpack::scale_of_level(want.e41).unwrap_or(0),
+                hd: hd_patches.map(|patches| {
+                    let touched: std::collections::HashSet<usize> = patches.iter().map(|p| p.page).collect();
+                    HdCar {
+                        pages: hd_pages
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                p.map(|mut p| {
+                                    if race_roof.is_some() && !touched.contains(&i) {
+                                        p.rgba = Vec::new();
+                                    }
+                                    p
+                                })
+                            })
+                            .collect(),
+                        patches,
+                        tex: hd_tex,
+                    }
+                }),
+                round_tried: want.e42,
+                round_static,
+                round_deform,
+            },
+            source: None,
         })
     }
 
@@ -1415,8 +1769,13 @@ impl CarModel {
         // `update_damage` overwrites it once this instance takes zone damage. Re-uploaded from
         // `base`/`indices`, not copied GPU-side, so a template already crushed by another
         // instance is not what this instance starts from.
-        for p in &mut c.deform {
+        for (j, p) in c.deform.iter_mut().enumerate() {
             p.mesh = r.upload_mesh(&MeshData { vertices: p.base.clone(), indices: p.indices.clone() });
+            // ENHANCEMENT ENH-LIVETEX: its refined sibling, a pristine copy of its own
+            if let Some(Some(rd)) = c.live.round_deform.get_mut(j) {
+                rd.mesh = r.upload_mesh(&MeshData { vertices: rd.base.clone(), indices: rd.indices.clone() });
+                r.set_mesh_twin(p.mesh, Some(rd.mesh));
+            }
         }
         // the decal pages any zone can touch: a fresh texture (pristine pixels) plus a fresh
         // material for every existing material that samples it, so its bind group is not shared
@@ -1428,9 +1787,21 @@ impl CarModel {
             let mut tex_remap: HashMap<nfs_renderer::TextureId, nfs_renderer::TextureId> = HashMap::new();
             for page_index in touched {
                 let (Some(base), Some(&old_tex)) = (c.damage_pages.get(page_index), c.page_textures.get(page_index)) else { continue };
-                let new_tex = r.upload_texture_mips(base.width, base.height, &[base.cache_rgba().into_owned()]);
+                // ENHANCEMENT E2: as the first upload of the page (the page's kind is not kept; `Test(10)`
+                // is the car pages' draw state, a blended page's alpha is only rarely under 11)
+                let new_tex = r.upload_texture_generated(base.width, base.height, &base.cache_rgba(), nfs_renderer::MipAlpha::for_texture(true));
                 c.page_textures[page_index] = new_tex;
                 tex_remap.insert(old_tex, new_tex);
+                // ENHANCEMENT ENH-LIVETEX: and the HD twin of the page, pristine too
+                if let Some(hd) = c.live.hd.as_mut()
+                    && let Some(Some(hp)) = hd.pages.get(page_index)
+                    && !hp.rgba.is_empty()
+                {
+                    let alpha = nfs_renderer::MipAlpha::for_texture(!(hp.is_window || hp.is_alpha));
+                    let twin = r.upload_texture_generated(hp.width, hp.height, &hp.rgba, alpha);
+                    r.set_texture_twin(new_tex, Some(twin));
+                    hd.tex[page_index] = Some(twin);
+                }
             }
             let mut mat_remap: HashMap<MaterialId, MaterialId> = HashMap::new();
             let mut remap = |mid: &mut MaterialId, material_light: &mut MaterialMap<nfs_formats::crp::LayerLight>, shadowed: &mut MaterialSet| {
@@ -1462,6 +1833,11 @@ impl CarModel {
         // next `update_damage` call (before this instance's own `draw_items`) fills it in
         c.damage_shown = [0.0; 10];
         c
+    }
+
+    /// ENHANCEMENT ENH-LIVETEX: the meshes of every body and wheel part, in order (what a twin pairs by position).
+    fn part_meshes(&self) -> Vec<MeshId> {
+        self.body.iter().map(|b| b.0).chain(self.wheels.iter().flat_map(|w| w.parts.iter().map(|p| p.0))).collect()
     }
 
     /// **0x438230(0)**, which `R3DCar` slot 7 runs every frame (0x4383CC): when any of the ten
@@ -1500,6 +1876,34 @@ impl CarModel {
                     out.position = [out.position[0] + k_f * d[0], out.position[1] + k_f * d[1], out.position[2] + k_f * d[2]];
                 }
                 r.update_mesh_vertices(p.mesh, &v);
+            }
+            // ENHANCEMENT ENH-LIVETEX: the refined siblings crush the same way (their own vertices, the blended crush vectors)
+            for p in self.live.round_deform.iter().flatten() {
+                if !p.zone.iter().any(|&z| changed.get(z as usize).copied().unwrap_or(false)) {
+                    continue;
+                }
+                let mut v = p.base.clone();
+                for (k, out) in v.iter_mut().enumerate() {
+                    let Some(&k_f) = f.get(p.zone[k] as usize) else { continue };
+                    let d = p.delta[k];
+                    out.position = [out.position[0] + k_f * d[0], out.position[1] + k_f * d[1], out.position[2] + k_f * d[2]];
+                }
+                r.update_mesh_vertices(p.mesh, &v);
+            }
+        }
+        // ENHANCEMENT ENH-LIVETEX: the HD twins of the touched pages, recomposed from the HD base page and the HD-scale decals
+        if let Some(hd) = &self.live.hd {
+            let touched: std::collections::BTreeSet<usize> = hd.patches.iter().map(|p| p.page).collect();
+            for page_index in touched {
+                let (Some(Some(base)), Some(Some(tex))) = (hd.pages.get(page_index), hd.tex.get(page_index)) else { continue };
+                if base.rgba.is_empty() {
+                    continue;
+                }
+                let mut page = base.clone();
+                for patch in hd.patches.iter().filter(|p| p.page == page_index) {
+                    nfs_assets::car::blend_patch(&mut page, patch, damage[patch.zone as usize]);
+                }
+                r.update_texture(*tex, &TextureData::single(page.width, page.height, page.rgba));
             }
         }
         if self.damage_patches.is_empty() {
@@ -1544,50 +1948,15 @@ impl CarModel {
     /// toggles it (`^= 3`, 0x49941D), so a day race's lamps rise when the player switches them on.
     pub fn update_animation(&mut self, r: &mut Renderer, dt_ms: u32, speed_mps: f32, headlights_on: bool, tiny: bool, reverse: bool) {
         // the wing's easer: advance, then (0x43892B) re-arm when the gate holds and it is done
-        let e = &mut self.spoiler;
-        if e.elapsed < e.duration {
-            e.elapsed = e.elapsed.saturating_add(dt_ms);
-        }
         let len = self.anim_length[2] as f32;
-        let want = if speed_mps > 22.222 {
-            Some(len)
-        } else if speed_mps < 13.889 {
-            Some(0.0)
-        } else {
-            None
-        };
-        if let Some(want) = want
-            && e.elapsed >= e.duration
-        {
-            // 0x438970…0x4389CC: the travel's current value becomes the new start
-            e.from = e.to;
-            e.to = want;
-            e.elapsed = 0;
-            e.duration = 2000;
-        }
-        let v = if e.duration == 0 || e.elapsed >= e.duration {
-            e.to
-        } else {
-            e.from + (e.to - e.from) * (e.elapsed as f32 / e.duration as f32)
-        };
+        let v = self.spoiler.wing_step(dt_ms, speed_mps, len);
         self.set_anim(r, 2, v);
         if tiny {
             let t = if reverse { 0.0 } else { (speed_mps * 0.067).min(1.0) };
             self.set_anim(r, 7, t);
         }
         if self.headlight_extent != 0.0 {
-            let e = &mut self.headlight;
-            let want = if headlights_on { 1.0 } else { 0.0 };
-            if e.elapsed < e.duration {
-                e.elapsed = e.elapsed.saturating_add(dt_ms);
-            } else if e.to != want {
-                e.from = e.to;
-                e.to = want;
-                e.elapsed = 0;
-                e.duration = 1000;
-            }
-            let t = if e.duration == 0 { 1.0 } else { (e.elapsed as f32 / e.duration as f32).min(1.0) };
-            let v = e.from + (e.to - e.from) * t;
+            let v = self.headlight.lamp_step(dt_ms, headlights_on);
             let x = self.headlight_extent;
             self.set_channel(17, v * x);
         }
@@ -1596,6 +1965,11 @@ impl CarModel {
     /// Slot 9's driver half (0x438B2C…0x439352, the race only): the right arm (animation 4), the
     /// left arm (5) and the body (6), `CarModel`'s eight keyframe players, and `R3DCar+0x564` /
     /// `+0x566`. `RE/notes/car-model.md` "Slot 9" has the whole of it.
+    ///
+    /// The players' clock is `rdtsc` (0x438B92, 0x438DC4, 0x438F13, 0x438FA9, 0x439172, 0x4391C6 under
+    /// `[0x5DEB24]`), the durations ms × the measured rate `[0x5CE908]` (nfs5.dll rescales the
+    /// constants, 0x438DE1 / 0x5B3684 / 0x5B3688, so the product stays ms): wall-clock time, running
+    /// through a pause. `dt_ms` is the frame's real time in whole ms (`car-model.md` "Slot 9's clock").
     pub fn update_driver(&mut self, r: &mut Renderer, dt_ms: u32, d: &DriverInputs) {
         // under detail 1 the driver is posed and nothing else runs (0x438B2C…0x438B5A)
         if d.detail < 1 {
@@ -1770,8 +2144,6 @@ impl CarModel {
     /// is `car+0xDB4`, `speed` `car+0xEC4`; `dt_ms` advances the clock 0x53C2E0 stands for.
     pub fn update_race_channels(&mut self, dt_ms: u32, steer: [f32; 2], spin: [f32; 4], roll: [f32; 4], rpm: f32, speed: f32) {
         self.clock_ms += dt_ms as u64;
-        // `TIMER_getTicks` (0x53C2E0 → `[0x6B7C7C]`) counts at 128 Hz (`timing.md`)
-        let clock = (self.clock_ms * 128 / 1000) as u32;
         let yz = &mut self.channel_yz;
         // 1, 2 `.y` = the fronts' steer; 1…4 `.x` = −the wheel's turn (`+0x88`); `.z` is the
         // wheel's `+0x70` (`Wheel::render_angle`, 0x4384F3…0x43852F), in turns
@@ -1796,7 +2168,7 @@ impl CarModel {
             self.channel_turns[18 + k] = 0.0;
         }
         // 22 `.y`: 0x53C2E0() · 1/128 — the cop's siren glare, a turn a second (0x43872C…0x43874C)
-        yz[22][0] = (clock as f32 * 0.007_812_5).fract();
+        yz[22][0] = siren_turn(self.clock_ms);
     }
 
     /// Channel 22 alone — the one slot 9 channel that reads no car state, only the clock — for the
@@ -1804,8 +2176,7 @@ impl CarModel {
     /// what the original's per-car copies do too.
     pub fn update_clock_channels(&mut self, dt_ms: u32) {
         self.clock_ms += dt_ms as u64;
-        let clock = (self.clock_ms * 128 / 1000) as u32;
-        self.channel_yz[22][0] = (clock as f32 * 0.007_812_5).fract();
+        self.channel_yz[22][0] = siren_turn(self.clock_ms);
     }
 
     /// The lids' two easers, 0x439A00 / 0x439AA0 (hood) and 0x439B30 / 0x439BD0 (engine lid):
@@ -1942,6 +2313,9 @@ impl CarModel {
                 let local = &(*local * lift(info.move_channel));
                 let m = match self.body_channel.get(i).copied().unwrap_or(0) {
                     0 => *local,
+                    // a front-end room: slot 9's race half does not run (0x43845B), so 5 and
+                    // 18…21 are the model's own channels like the rest (see `front_end`)
+                    n if self.front_end => *local * self.channel_matrix(n),
                     // 18…21 are channels 1…4 with `.x` cleared (0x438669…0x438726) — the wheel shadow
                     // and the parts that turn with the steer but do not spin. Taking them from the
                     // caller's `steer` instead of this model's own channels is what lets the traffic
@@ -1953,6 +2327,12 @@ impl CarModel {
                     // share one model per car type and would otherwise hold the wheel straight.
                     5 => *local * Mat4::from_rotation_z((steer[0] + steer[1]).clamp(-STEERING_WHEEL_LIMIT, STEERING_WHEEL_LIMIT) * std::f32::consts::TAU),
                     n => *local * self.channel_matrix(n),
+                };
+                // ENHANCEMENT E52: the panel stretched along its own height AFTER its turn, in the view's vertical (at each of its three
+                // rest poses the face's ends are at `±half` of that axis); level 0 never takes this branch
+                let m = match self.seam_stretch.get(i).copied() {
+                    Some(s) if self.seam_closed && s != 1.0 => *local * Mat4::from_scale(Vec3::new(1.0, s, 1.0)) * (local.inverse() * m),
+                    _ => m,
                 };
                 items.push((self.body_order.get(i).copied().unwrap_or(u32::MAX), DrawItem::new(*mesh, *material, to_body * m)));
             }
@@ -2091,110 +2471,6 @@ impl CarModel {
     }
 }
 
-/// One mesh of a morphing article: its frame-0 vertices and every frame's positions.
-#[derive(Clone)]
-struct MorphPart {
-    mesh: MeshId,
-    /// The vertices last blended and queued for the mesh (the frame-0 vertices at first, which is
-    /// what the upload holds): the next blend rewrites only the positions, in place.
-    scratch: Vec<Vertex>,
-    /// `Renderer::mesh_writes` of the mesh right after this part's last write (0 at the upload):
-    /// the mesh still holds `scratch` while the count is the same.
-    seen: u32,
-    frames: Vec<Vec<[f32; 3]>>,
-}
-
-fn mm_positions(m: &MeshData) -> Vec<[f32; 3]> {
-    m.vertices.iter().map(|v| v.position).collect()
-}
-
-impl CarModel {
-    /// **0x4D1990(1, state)**: the roof animation to `length · state / 255` frames (0x4D199F…
-    /// 0x4D19BA), which 0x4380D0 splits as `frame = fistp(t − 0.5)`, the fraction the rest, and
-    /// the draw (0x43E2FD…0x43E35B) blends each vertex `A + (B − A)·frac` between that frame and
-    /// the next — the frame alone where there is no next. Past the last frame the part keeps it.
-    pub fn set_roof(&mut self, r: &mut Renderer, state: i32) {
-        if self.anim_length[1] == 0 || state == self.roof_state {
-            return;
-        }
-        self.roof_state = state;
-        let t = self.anim_length[1] as f32 * state as f32 * (1.0 / 255.0);
-        self.set_anim(r, 1, t);
-    }
-
-    /// The roof state [`set_roof`](Self::set_roof) last took — what the front end's car object
-    /// keeps at `+4` and 0x4D19E0(1) answers.
-    pub fn roof_state(&self) -> i32 {
-        self.roof_state
-    }
-
-    /// `0x438190(n)`: animation `n`'s length in frames, 0 when the car has none.
-    pub fn anim_length(&self, n: usize) -> u32 {
-        self.anim_length.get(n).copied().unwrap_or(0)
-    }
-
-    /// **0x4380D0(n, t)**: animation `n` to time `t` frames, clamped to `[0, length]`.
-    pub fn set_anim(&mut self, r: &mut Renderer, n: usize, t: f32) {
-        let len = self.anim_length(n);
-        if len == 0 {
-            return;
-        }
-        let t = t.clamp(0.0, len as f32);
-        if t == self.anim_time[n] {
-            return;
-        }
-        self.anim_time[n] = t;
-        let frame = (t - 0.5).round_ties_even().max(0.0) as usize;
-        let frac = t - frame as f32;
-        self.blend(r, n, frame, frame + 1, frac);
-    }
-
-    /// Write animation `n`'s `{frame, next, frac}` straight into its record, as slot 9's keyframe
-    /// copies do (0x439035…0x43908D for the right arm, 0x4392F1…0x43933C for the body): the draw
-    /// (0x43E2FD…0x43E35B) blends each vertex from `frame` toward `next` by `frac`.
-    fn set_anim_keys(&mut self, r: &mut Renderer, n: usize, frame: u32, next: u32, frac: f32) {
-        if self.anim_length(n) == 0 {
-            return;
-        }
-        // a key write is not a time: forget the last one so a later 0x4380D0 re-uploads
-        self.anim_time[n] = -1.0;
-        self.blend(r, n, frame as usize, next as usize, frac);
-    }
-
-    /// The draw's blend of animation `n`'s parts (0x43E2FD…0x43E35B). Each part keeps the vertices it
-    /// last queued: the positions are blended in place (the same `A + (B − A)·frac` per vertex, the
-    /// other fields are the frame-0 ones, which nothing rewrites) and the mesh is rewritten only when
-    /// a position changed bit for bit or someone else (the crush, another instance sharing the mesh)
-    /// has written it since — a write of the bytes the mesh already holds is not made.
-    fn blend(&mut self, r: &mut Renderer, n: usize, frame: usize, next: usize, frac: f32) {
-        if self.blended[n] == Some((frame, next, frac)) {
-            return;
-        }
-        self.blended[n] = Some((frame, next, frac));
-        for p in &mut self.morph[n] {
-            let Some(a) = p.frames.get(frame.min(p.frames.len() - 1)) else { continue };
-            let b = p.frames.get(next);
-            let frac = if frame >= p.frames.len() { 0.0 } else { frac };
-            let mut changed = p.seen != r.mesh_writes(p.mesh);
-            for (i, out) in p.scratch.iter_mut().enumerate() {
-                let pa = Vec3::from(a[i]);
-                let position = match b {
-                    Some(b) => (pa + (Vec3::from(b[i]) - pa) * frac).to_array(),
-                    None => a[i],
-                };
-                if position.map(f32::to_bits) != out.position.map(f32::to_bits) {
-                    out.position = position;
-                    changed = true;
-                }
-            }
-            if changed {
-                r.update_mesh_vertices(p.mesh, &p.scratch);
-                p.seen = r.mesh_writes(p.mesh);
-            }
-        }
-    }
-}
-
 /// A render object's light block, `obj+0x2F4` (`RE/notes/lighting.md` §6): seven colour slots —
 /// slot 3 is the direction — and the material colour at `+0x74` that scales the directional half.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2260,5 +2536,248 @@ impl CarModel {
             it.layer_light = self.material_light.get(&it.material).and_then(|l| block.layer_light(*l));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod anim_clock_tests {
+    use super::{ChannelEase, KeyPlayer, REVERSE_ON, siren_turn};
+
+    /// The frames' steps the app hands slot 9 (`open-unleashed` `fe_step_ms`): the real time of each
+    /// frame in whole ms, the fraction carried to the next — a millisecond clock read every frame.
+    fn steps(fps: f32, secs: f32) -> Vec<u32> {
+        let mut carry = 0.0f32;
+        (0..(fps * secs).round() as u32)
+            .map(|_| {
+                let want = 1000.0 / fps + carry;
+                let ms = want.floor().clamp(0.0, 250.0) as u32;
+                carry = (want - ms as f32).clamp(0.0, 1.0);
+                ms
+            })
+            .collect()
+    }
+
+    /// The state of the siren, the wing, the pop-up lamps and a driver gesture after `secs` of frames
+    /// at `fps`, each frame advanced by `step(fps)` ms.
+    fn state(fps: f32, secs: f32, fixed: Option<u32>) -> (u64, f32, f32, f32, (u32, u32, f32)) {
+        let (mut clock, mut wing, mut lamp, mut gesture) = (0u64, ChannelEase::default(), ChannelEase::default(), KeyPlayer::default());
+        let (mut w, mut l) = (0.0, 0.0);
+        // a gesture's table over a long travel (2400 ms), so it is still running at every sample
+        gesture.start(REVERSE_ON[2], 0, 2400);
+        let frames = steps(fps, secs);
+        for ms in frames.iter().map(|&ms| fixed.unwrap_or(ms)) {
+            clock += ms as u64;
+            // 30 m/s, over the 80 km/h gate: the wing rises toward animation 2's length 6 over 2000 ms
+            w = wing.wing_step(ms, 30.0, 6.0);
+            l = lamp.lamp_step(ms, true);
+            gesture.step(clock);
+        }
+        (clock, siren_turn(clock), w, l, (gesture.frame, gesture.next, gesture.frac))
+    }
+
+    /// The same real time gives the same animation state at any frame rate (the
+    /// original's clocks are `GetTickCount`, `rdtsc` and the 128 Hz timer, `car-model.md` "Slot 9's
+    /// clock"); the old fixed 16 ms a frame ran them at fps / 62.5.
+    #[test]
+    fn slot_9_clocks_are_frame_rate_independent() {
+        for secs in [1.0f32 / 3.0, 2.0 / 3.0, 1.0, 4.0 / 3.0] {
+            let (c0, s0, w0, l0, g0) = state(60.0, secs, None);
+            for fps in [30.0f32, 60.0, 75.0, 120.0, 144.0, 240.0] {
+                let (c, s, w, l, g) = state(fps, secs, None);
+                assert!(c.abs_diff((secs * 1000.0).round() as u64) <= 2, "{fps} fps {secs} s: clock {c}");
+                assert!(c.abs_diff(c0) <= 2, "{fps} fps {secs} s: clock {c} vs {c0}");
+                let ds = (s - s0).abs();
+                assert!(ds.min(1.0 - ds) <= 2.0 / 128.0 + 1e-6, "{fps} fps {secs} s: siren {s} vs {s0}");
+                // the easers start on the frame that re-arms them (`start = GetTickCount()` that frame,
+                // 0x438A50…0x438A55), so their travel trails the clock by one frame: within that frame and 2 ms
+                let lag = 1000.0 / fps.min(60.0) + 2.0;
+                assert!((w - w0).abs() <= 6.0 * lag / 2000.0 + 1e-4, "{fps} fps {secs} s: wing {w} vs {w0}");
+                assert!((l - l0).abs() <= lag / 1000.0 + 1e-4, "{fps} fps {secs} s: lamps {l} vs {l0}");
+                // the gesture: the same key pair, the fraction within 2 ms of travel (2 keys over 2400 ms)
+                assert!(g.0 == g0.0 && g.1 == g0.1 && (g.2 - g0.2).abs() <= 2.0 * 2.0 / 2400.0 + 1e-4, "{fps} fps {secs} s: gesture {g:?} vs {g0:?}");
+            }
+        }
+        // the defect it replaces: 16 ms a frame at 120 fps ran 1.92 s of animation in 1 s
+        assert_eq!(state(120.0, 1.0, Some(16)).0, 1920);
+    }
+
+    /// The numeric trace of the report (`cargo test -p nfs-game slot_9_trace -- --nocapture`): the
+    /// siren's phase, the wing and the lamps over the same real time, the old fixed step against the
+    /// real one, at 60 and 120 fps.
+    #[test]
+    fn slot_9_trace() {
+        eprintln!("  t s  | fps | step  | clock ms | siren turn | wing (0..6) | lamps (0..1)");
+        for secs in [0.25f32, 0.5, 1.0] {
+            for fps in [60.0f32, 120.0] {
+                for (name, fixed) in [("16 ms", Some(16)), ("real", None)] {
+                    let (c, s, w, l, _) = state(fps, secs, fixed);
+                    eprintln!("  {secs:4.2} | {fps:3} | {name:5} | {c:8} | {s:10.4} | {w:11.3} | {l:.3}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    /// The car draw's calls (the dll's 0x10001090): the driver from the dll's `0x10005094` below
+    /// effective class 4, the body from LOD `eff` (`0x100050E0[7·detail + class]`), the wheels from
+    /// `0x1000516C[class]` (or the traffic's `0x10005188`), none with the flag.
+    #[test]
+    fn race_passes_follow_the_tables() {
+        let p = |lod, mask| CarPass { lod, mask, flag: false };
+        assert_eq!(race_passes(2, 2, false), vec![p(2, 0x80), p(3, 0x50), p(1, 0x20)]);
+        assert_eq!(race_passes(3, 0, false), vec![p(3, 0x80), p(4, 0x50), p(2, 0x20)]);
+        assert_eq!(race_passes(5, 1, false), vec![p(6, 0x50), p(3, 0x20)]);
+        assert_eq!(race_passes(3, 2, true), vec![p(3, 0x80), p(4, 0x50), p(1, 0x20)]);
+        // the finer tiers draw a lower LOD for the same class: effective class 2 at tier 3, 1 at tier 4
+        assert_eq!(race_passes(3, 3, false), vec![p(2, 0x80), p(3, 0x50), p(2, 0x20)]);
+        assert_eq!(race_passes(3, 4, false), vec![p(1, 0x80), p(2, 0x50), p(2, 0x20)]);
+        // the driver view: the cabin pass from LOD 2 (tiers 0 … 2) with the flag at class 2 and up,
+        // the steering wheel, the hands from tier 2 up
+        let f = |lod, mask| CarPass { lod, mask, flag: true };
+        let c = |lod, flag| CarPass { lod, mask: 0x10, flag };
+        assert_eq!(in_car_passes(0, 0, false), vec![c(2, false), f(1, 0x40)]);
+        assert_eq!(in_car_passes(0, 1, false), vec![c(2, false), f(1, 0x40)]);
+        assert_eq!(in_car_passes(3, 2, false), vec![c(2, true), f(1, 0x40), f(2, 0x80)]);
+        assert_eq!(in_car_passes(3, 2, true), vec![c(2, true), f(1, 0x40)]);
+        assert_eq!(in_car_passes(1, 4, false), vec![c(1, false), f(1, 0x40), f(1, 0x80)]);
+    }
+
+    /// `nfs5.dll`'s virtual 2-D screen (dll 0x10003840): (640, 480) at 4:3, (480 · r, 480) above,
+    /// (640, 640 / r) below.
+    #[test]
+    fn virtual_screen_follows_the_aspect() {
+        assert_eq!(virtual_screen(640.0, 480.0), (640.0, 480.0));
+        assert_eq!(virtual_screen(1024.0, 768.0), (640.0, 480.0));
+        let (w, h) = virtual_screen(1280.0, 800.0);
+        assert!((w - 768.0).abs() < 1e-3 && h == 480.0);
+        let (w, h) = virtual_screen(1280.0, 1024.0);
+        assert!(w == 640.0 && (h - 512.0).abs() < 1e-3);
+    }
+
+    /// `nfs5.dll`'s virtual 2-D width (dll 0x10003840): 640 up to 4:3, `480 · w / h` above.
+    #[test]
+    fn virtual_width_follows_the_aspect() {
+        assert_eq!(virtual_width(640.0, 480.0), 640.0);
+        assert_eq!(virtual_width(1024.0, 768.0), 640.0);
+        assert_eq!(virtual_width(800.0, 800.0), 640.0);
+        assert!((virtual_width(1280.0, 800.0) - 768.0).abs() < 1e-3);
+        assert!((virtual_width(1920.0, 1080.0) - 853.3333).abs() < 1e-2);
+    }
+
+    /// 0x43C8AC…0x43C8E9: the LOD, `Base+78 & mask & 0xF0`, and the two flag bytes — the hands
+    /// (`Base+81` and `+82`) only ever in a flagged call.
+    #[test]
+    fn a_part_meets_a_pass_by_its_bytes() {
+        let hand = PartInfo { lod: 1, mask: 0x81, inside: true, inside_only: true, move_channel: -1 };
+        let driver = PartInfo { inside: false, inside_only: false, ..hand };
+        let body = PartInfo { lod: 3, mask: 0x1A, inside: true, inside_only: false, move_channel: -1 };
+        assert!(!hand.in_pass(&CarPass { lod: 1, mask: 0x80, flag: false }));
+        assert!(hand.in_pass(&CarPass { lod: 1, mask: 0x80, flag: true }));
+        assert!(driver.in_pass(&CarPass { lod: 1, mask: 0x80, flag: false }));
+        assert!(!driver.in_pass(&CarPass { lod: 1, mask: 0x80, flag: true }));
+        assert!(body.in_pass(&CarPass { lod: 3, mask: 0x50, flag: false }));
+        assert!(!body.in_pass(&CarPass { lod: 3, mask: 0x20, flag: false }));
+        assert!(!body.in_pass(&CarPass { lod: 2, mask: 0x50, flag: false }));
+    }
+
+    /// 0x445B10's coordinates: `1 / size` on the lateral axis, `aspect / size` on the forward one,
+    /// and the offsets `0.5 + 0.1 · lat / 6`, `0.5 + fwd / 6` of the car against its slice centre.
+    #[test]
+    fn sky_planes_follow_the_layer() {
+        let at = |pl: [f32; 4], p: Vec3| pl[0] * p.x + pl[1] * p.y + pl[2] * p.z + pl[3];
+        let c = Vec3::new(100.0, 5.0, -40.0);
+        let (lat, fwd) = (Vec3::X, Vec3::Z);
+        let (u, v) = sky_planes(c, c, lat, fwd, 6.0, 0.5);
+        assert!((at(u, c) - 0.5).abs() < 1e-5 && (at(v, c) - 0.5).abs() < 1e-5);
+        assert!((at(u, c + Vec3::new(3.0, 7.0, 0.0)) - 1.0).abs() < 1e-5);
+        assert!((at(v, c + Vec3::new(0.0, 0.0, 6.0)) - 1.0).abs() < 1e-5);
+        let o = c + Vec3::new(6.0, 0.0, 6.0);
+        let (u, v) = sky_planes(o, c, lat, fwd, 6.0, 0.5);
+        assert!((at(u, o) - 0.6).abs() < 1e-5);
+        assert!((at(v, o) - 1.5).abs() < 1e-5);
+    }
+
+    /// 0x470E90 for a one-shot piece: 31 frames at `playbackrate=5` run 1.28 ticks a frame and stop
+    /// once frame 29 is reached; the drift grows as `ticks · rate`.
+    #[test]
+    fn piece_sampler_runs_out_and_drifts() {
+        use nfs_formats::crp::{AnimFrame, AnimTrack};
+        let frames = (0..31).map(|k| AnimFrame { rotation: [0.0, 0.0, 0.0, 1.0], position: [0.0, k as f32, 0.0], scale: [1.0; 3] }).collect();
+        let track = AnimTrack { frames };
+        let flags = nfs_formats::animdefs::PieceFlags::default();
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 0);
+        assert!(playing && m.w_axis.truncate().length() < 1e-6);
+        // 16 ticks = 12.5 frames: y halfway between 12 and 13, x drift 16 · 1.28
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 16);
+        assert!(playing);
+        assert!((m.w_axis.y - 12.5).abs() < 1e-4 && (m.w_axis.x - 16.0 * 1.28).abs() < 1e-3, "{m:?}");
+        // 29 frames = 37.12 ticks: the last frame, held, and the player done
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 38);
+        assert!(!playing && (m.w_axis.y - 30.0).abs() < 1e-6);
+        assert!(sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 37).1);
+    }
+
+    /// `AnimatedSound::eval_pair` (`engine-audio.md` §7.4's `p1`/`p2`, the autobahn train's own
+    /// ambient-sound path source): a straight-line 5-frame stand-in track, the real
+    /// `WANIM_BUNDLE_DEFAULT_*` rate/loop rule — `p2` is one 0x20-tick (0.5 s) sample ahead of `p1`.
+    #[test]
+    fn animated_sound_samples_p1_and_p2_a_half_second_apart() {
+        let frames = (0..5).map(|k| nfs_formats::crp::AnimFrame { rotation: [0.0, 0.0, 0.0, 1.0], position: [k as f32 * 10.0, 0.0, 0.0], scale: [1.0; 3] }).collect();
+        let sound = AnimatedSound {
+            def: nfs_formats::animdefs::SoundDef { patch_id: 833, range: 300.0, fade_in: 17.0, trigger: 0, fade_out: 0, min_repeat: 0, random_repeat: 0, volume: 100 },
+            label: "Locomotive".to_string(),
+            track: nfs_formats::crp::AnimTrack { frames },
+            seconds_per_frame: WANIM_BUNDLE_DEFAULT_SECONDS_PER_FRAME,
+            looping: WANIM_BUNDLE_DEFAULT_LOOPING,
+            ambience_index: None,
+        };
+        // tick 0: p1 at t=0 (frame 0, x=0), p2 at t=0x20/64=0.5 s = 5 frames in, wraps `% (5-2)=%3`
+        let (p1, p2) = sound.eval_pair(0);
+        assert_eq!(p1, [0.0, 0.0, 0.0]);
+        assert_ne!(p1, p2, "p2 is a genuinely later sample, not a repeat of p1");
+        // a full tick later, both samples have advanced
+        let (p1b, _p2b) = sound.eval_pair(64);
+        assert_ne!(p1, p1b);
+    }
+
+    /// 0x438B73…0x438C30: a player walks its table over the duration — frame, next and the
+    /// fraction between — and stops, keeping its last frame, once the duration is out.
+    #[test]
+    fn key_player_walks_its_table() {
+        let mut p = KeyPlayer::default();
+        p.start(GEAR_GESTURES[0], 1000, 500);
+        assert_eq!((p.frame, p.next, p.frac), (0, 10, 0.0));
+        // half way: p = 0.5 · 10 = 5 → table[fistp(4.5)] = table[4], table[fistp(5.5)] = table[6]
+        p.step(1250);
+        assert_eq!((p.frame, p.next), (GEAR_GESTURES[0][4], GEAR_GESTURES[0][6]));
+        assert!((p.frac - 1.0).abs() < 1e-6);
+        p.step(1499);
+        assert!(p.active());
+        p.step(1500);
+        assert!(!p.active());
+        assert_eq!(p.frame, GEAR_GESTURES[0][9]);
+    }
+
+    /// Every gesture starts and ends on its steering frame, and the handbrake and reverse tables
+    /// meet in the held frame (19 / 7) — the tables as the image has them.
+    #[test]
+    fn gesture_tables_round_trip() {
+        for (i, g) in GEAR_GESTURES.iter().enumerate() {
+            assert_eq!((g[0], *g.last().unwrap()), (i as u32, i as u32));
+        }
+        for i in 0..10 {
+            assert_eq!(HANDBRAKE_ON[i][0], i as u32);
+            assert_eq!(HANDBRAKE_ON[i][2], 19);
+            assert_eq!(HANDBRAKE_OFF[i][0], 19);
+            assert_eq!(HANDBRAKE_OFF[i][2], i as u32);
+        }
+        for i in 0..5 {
+            assert_eq!(*REVERSE_ON[i].last().unwrap(), 7);
+            assert_eq!(REVERSE_OFF[i][0], 7);
+        }
     }
 }

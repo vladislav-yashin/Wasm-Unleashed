@@ -58,7 +58,7 @@ jobs:
           make -n web-data GAME_DIR=/tmp/game >/dev/null
 
       - name: Install wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+        run: make install-wasm-bindgen
 
       - name: Build browser distribution
         run: python3 tools/web/build.py

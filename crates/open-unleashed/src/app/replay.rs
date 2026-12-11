@@ -13,7 +13,7 @@ impl App {
             return;
         };
         if matches!(r.mode, Mode::Recording | Mode::Full) {
-            let done = self.race.as_ref().map(|r| r.finished).unwrap_or(false) || self.player_eliminated;
+            let done = self.race.as_ref().map(|r| r.finished).unwrap_or(false) || self.ko.player_eliminated;
             if done && !self.replay.saved {
                 self.save_replay();
             }
@@ -40,7 +40,7 @@ impl App {
     /// port's `--replay` and every race started from the command line) main leaves its loop at
     /// 0x4B6FB5 and the program ends (0x4B6FC0…0x4B6FE5, `return 0`). *(Until 2026-09-27 the port
     /// dropped the stream there and drove on as a live race.)* `true` when the program is ending.
-    pub(crate) fn replay_exit_check(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn replay_exit_check(&mut self, event_loop: &LoopCtl) -> bool {
         use nfs_game::replay::Mode;
         let Some(r) = self.replay.stream.as_ref() else {
             return false;
@@ -71,7 +71,7 @@ impl App {
     /// the replay bar's scripted press and its frame, and the diagnostic `NFS_REPLAY_TYPE`, typed into `HReplaySave`'s
     /// name once the bar's scripted press (or a real one) has just opened it (0x430E10, `replay_save_click` reads it from
     /// the field the same way). `true` when the program is ending: the caller returns.
-    pub(crate) fn race_frame_epilogue(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn race_frame_epilogue(&mut self, event_loop: &LoopCtl) -> bool {
         // 0x415CB3: the played-back stream's end, after the catch-up loop
         if self.replay_exit_check(event_loop) {
             return true;
@@ -182,7 +182,7 @@ impl App {
     /// `"%s.rpl"` over `Replay.List`'s current name, and the start check 0x4D5730 skips the
     /// game-type switch and the car checks for it (0x4D5786). Here: that file read, the stream set
     /// playing, the race set up from its snapshot, and the race started.
-    pub(crate) fn start_replay(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn start_replay(&mut self, event_loop: &LoopCtl) {
         let names = self.replay_names();
         let Some(name) = names.get(self.fe.replay_sel.min(names.len().saturating_sub(1))).cloned() else { return };
         let Some(dir) = self.replay.path.parent().map(|d| d.to_path_buf()) else { return };
@@ -221,7 +221,7 @@ impl App {
             // `.TRANSMISSION` is the recording's (`carinfo+0xC` of the restored block, `player_automatic`); a file
             // from before the field takes the session's option (PORT-DEVIATION D22, logged below)
             let automatic = setup.transmission.unwrap_or_else(|| {
-                tracing::info!("replay: no .TRANSMISSION in the setup, the session's Car.Transmission option is used (APPROXIMATION)");
+                tracing::info!("replay: no .TRANSMISSION in the setup, the session's Car.Transmission option is used (PORT-DEVIATION D22)");
                 self.player_automatic()
             });
             // the car-info record of slot 0 `Replay_begin` 0x413CF0 restored: `.PARTINDEX`, `.PARTDAMAGE`, the
@@ -238,7 +238,7 @@ impl App {
                     self.specs.apply_setup(&c.setup.unwrap_or(nfs_game::career::CAR_SETUP_DEFAULT), automatic);
                 }
                 None => {
-                    tracing::info!("replay: no car record in the setup, the car is a fresh catalogue car (APPROXIMATION)");
+                    tracing::info!("replay: no car record in the setup, the car is a fresh catalogue car (PORT-DEVIATION D22)");
                     nfs_game::career::fold_fresh_car(&mut self.specs, &e.stock_parts, &table, &e.sim_family, automatic);
                 }
             }
@@ -272,7 +272,7 @@ impl App {
         self.mission = setup.mission.as_ref().and_then(|w| {
             let m = career_ui::MissionStart::from_replay_words(&self.paths, w, setup.scene);
             if m.is_none() {
-                tracing::info!("replay: the recorded mission matches no nfs5.fac record, no mission HUD (APPROXIMATION)");
+                tracing::info!("replay: the recorded mission matches no nfs5.fac record, no mission HUD (PORT-DEVIATION D22)");
             }
             m
         });
@@ -305,12 +305,12 @@ impl App {
     /// not carry (a `.prpl` from before them) falls back and says so: single race (not a lap knockout),
     /// the front end's current `Game.GameType`, the last launch's camera list (PORT-DEVIATION D22).
     pub(crate) fn apply_replay_launch_block(&mut self, setup: &nfs_game::replay::ReplaySetup) {
-        self.quick_knockout = setup.race_type == Some(3);
+        self.ko.quick_knockout = setup.race_type == Some(3);
         self.road.cops_race = setup.race_type == Some(1);
         self.road.cop_count = if setup.fegame_type == Some(9) { 2 } else { 4 };
         match setup.camera.as_ref().filter(|c| !c.is_empty()) {
             Some(c) => self.camera_cycle = c.iter().map(|&v| v as u16).collect(),
-            None => tracing::info!(cycle = ?self.camera_cycle, "replay: no camera list in the setup, the last launch's stays (APPROXIMATION)"),
+            None => tracing::info!(cycle = ?self.camera_cycle, "replay: no camera list in the setup, the last launch's stays (PORT-DEVIATION D22)"),
         }
         // `DERBY` 0x1B and `NOCOLLISION` 0x29 are block words too: the smash-up cheat the race ran under (the
         // session's own bit comes back when the playback is left) and a positional network race's car-car pass
@@ -323,7 +323,7 @@ impl App {
             self.net_launch.nocollision = nc && setup.net.is_some();
         }
         if setup.race_type.is_none() || setup.fegame_type.is_none() {
-            tracing::info!(race_type = ?setup.race_type, fegame_type = ?setup.fegame_type, "replay: no RACE_TYPE / FEGAME_TYPE in the setup, a single race under the current Game.GameType (APPROXIMATION)");
+            tracing::info!(race_type = ?setup.race_type, fegame_type = ?setup.fegame_type, "replay: no RACE_TYPE / FEGAME_TYPE in the setup, a single race under the current Game.GameType (PORT-DEVIATION D22)");
         }
     }
 
@@ -366,7 +366,7 @@ impl App {
         if bar_cell_at(&cells, cx.floor() as i32, cy.floor() as i32).is_none() {
             return false;
         }
-        self.bar_press = Some((cx, cy));
+        self.hud_state.bar_press = Some((cx, cy));
         true
     }
 
@@ -395,7 +395,7 @@ impl App {
     ///
     /// Not carried: the network variant (`+0x198`). *(The tooltips 0x42DD10 and the auto-hide
     /// `+0x124` are ported since 2026-09-27: `Hud::replay_bar`, `App::replay_bar_frame`.)*
-    fn replay_bar_apply_press(&mut self, cx: f32, cy: f32, event_loop: &ActiveEventLoop) -> bool {
+    fn replay_bar_apply_press(&mut self, cx: f32, cy: f32, event_loop: &LoopCtl) -> bool {
         use nfs_game::replay::bar_cell_at;
         if !self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted)) || self.hud.is_none() {
             return false;
@@ -411,7 +411,7 @@ impl App {
     /// d-pad up the result pages again, d-pad down the restart (a network replay's previous car), X the
     /// save dialog, B quit; Y is the camera already (the bindings' `CameraView`, D44). `true` when the key
     /// pressed a cell.
-    pub(crate) fn pad_replay_bar_key(&mut self, k: nfs_input::MenuNav, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn pad_replay_bar_key(&mut self, k: nfs_input::MenuNav, event_loop: &LoopCtl) -> bool {
         use nfs_input::MenuNav as N;
         // the bar's cells (`BAR` order): 1 rest, 2 paus / next car, 3 quit, 4 speed, 5 Irac, 6 save; the
         // speed cell steps up (`+0x174` 5 → 6 → 7 → 8 → 5), so "down" is three steps and the last answers
@@ -423,12 +423,13 @@ impl App {
             N::Down => (1, 1),
             N::Aux => (6, 1),
             N::Back => (3, 1),
-            N::Alt => return false,
+            // D54's front-end keys (Start, View, the shoulders) mean nothing here
+            N::Alt | N::Start | N::View | N::Prev | N::Next | N::PageUp | N::PageDown | N::ScrollUp | N::ScrollDown => return false,
         };
         if !self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted)) || self.hud.is_none() {
             return false;
         }
-        self.replay_bar.away = 0;
+        self.hud_state.replay_bar.away = 0;
         self.replay_bar_cell(cell, presses, event_loop)
     }
 
@@ -479,13 +480,13 @@ impl App {
 
     /// A press on bar cell `cell` (0x42D880's answer): `presses` > 1 steps the speed cell's counter that
     /// many times and answers the last (a pad's "slower" is three steps of the cycle).
-    fn replay_bar_cell(&mut self, cell: usize, presses: usize, event_loop: &ActiveEventLoop) -> bool {
+    fn replay_bar_cell(&mut self, cell: usize, presses: usize, event_loop: &LoopCtl) -> bool {
         use nfs_game::replay::{bar_event, BarEvent};
         // `+0x198`, built for `FEGAME_TYPE 3` only (0x424F7B): a network race's replay has the network bar
         for _ in 1..presses {
-            let _ = bar_event(cell, &mut self.replay_bar, self.replay_net.is_some());
+            let _ = bar_event(cell, &mut self.hud_state.replay_bar, self.replay_net.is_some());
         }
-        let Some(ev) = bar_event(cell, &mut self.replay_bar, self.replay_net.is_some()) else { return false };
+        let Some(ev) = bar_event(cell, &mut self.hud_state.replay_bar, self.replay_net.is_some()) else { return false };
         tracing::info!(tick = self.tick, cell, event = ev.code(), "replay bar (0x42D880)");
         match ev {
             BarEvent::Camera => {
@@ -520,7 +521,7 @@ impl App {
             BarEvent::Speed(sp) => self.replay.speed = sp,
             BarEvent::Results => {
                 self.paused = false;
-                self.pause_confirm = None;
+                self.hud_state.pause_confirm = None;
                 self.replay_save.up = false;
                 self.replay_save.overwrite = false;
                 // the gates `[0x657E34]` (aborted — such a race is left, never replayed here),
@@ -531,11 +532,11 @@ impl App {
                 {
                     // `0x426C90(1)`: the queue from its start, no `HCongrats`
                     r.congrats = false;
-                    self.pages.page = 0;
-                    self.pages.tick = self.tick;
-                    self.pages.seen = None;
-                    self.pages.open_tick = None;
-                    self.pages.closing = None;
+                    self.hud_state.pages.page = 0;
+                    self.hud_state.pages.tick = self.tick;
+                    self.hud_state.pages.seen = None;
+                    self.hud_state.pages.open_tick = None;
+                    self.hud_state.pages.closing = None;
                 }
             }
             BarEvent::Save => self.open_replay_save(),
@@ -559,10 +560,10 @@ impl App {
     /// dialogs always do between presses), then the draw's open / close (0x42D22F…0x42D282, at
     /// `[0x606AC8]`), then the HUD frame's pin (0x425CF5…0x425D22: any dialog queued — the pause
     /// menu or its question, a result page, `HReplaySave` or its overwrite question).
-    pub(crate) fn replay_bar_frame(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn replay_bar_frame(&mut self, event_loop: &LoopCtl) {
         // the mailbox is taken and cleared here whatever the guard below finds — 0x435410 runs
         // unconditionally at the pump's head, before any `REPLAY` test
-        if let Some((cx, cy)) = self.bar_press.take() {
+        if let Some((cx, cy)) = self.hud_state.bar_press.take() {
             self.replay_bar_apply_press(cx, cy, event_loop);
         }
         if !self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted)) || self.hud.is_none() {
@@ -570,12 +571,12 @@ impl App {
         }
         let (cells, frame) = Hud::bar_geometry();
         let pointer = self.fe.cursor.map(|(x, y)| (x.floor() as i32, y.floor() as i32));
-        self.replay_bar.count(&cells, frame, pointer, self.replay_net.is_some());
+        self.hud_state.replay_bar.count(&cells, frame, pointer, self.replay_net.is_some());
         let clock = self.hud_clock();
-        self.replay_bar.transition(clock);
-        let page_up = self.results.is_some() && usize::from(self.pages.page) < self.result_pages().len();
+        self.hud_state.replay_bar.transition(clock);
+        let page_up = self.results.is_some() && usize::from(self.hud_state.pages.page) < self.result_pages().len();
         let queued = self.paused || self.replay_save.up || self.replay_save.overwrite || page_up;
-        self.replay_bar.pin(queued);
+        self.hud_state.replay_bar.pin(queued);
     }
 
     /// The bar's 0xF, in the pump (0x4264EE…0x42663C): the dialog on top closed (slot 5(0)) and
@@ -585,8 +586,8 @@ impl App {
     /// returned — command 3, the replay paused.
     fn open_replay_save(&mut self) {
         self.paused = false;
-        self.pause_confirm = None;
-        self.pages.page = self.result_pages().len() as u8;
+        self.hud_state.pause_confirm = None;
+        self.hud_state.pages.page = self.result_pages().len() as u8;
         self.replay_save.up = true;
         self.replay_save.overwrite = false;
         self.replay_save.opened = Some(Instant::now());
@@ -677,7 +678,7 @@ impl App {
     /// from the records (0x426B50…0x426C63). The port's race start reloads the track, as its
     /// "race again" does. What the restart does not touch survives it: the records, the track
     /// record already entered, the mission's verdict and the records page.
-    pub(crate) fn start_auto_replay(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn start_auto_replay(&mut self, event_loop: &LoopCtl) {
         self.auto_replay_due = false;
         if !self.replay.stream.as_ref().is_some_and(|r| matches!(r.mode, nfs_game::replay::Mode::Recording | nfs_game::replay::Mode::Full)) {
             return;
@@ -688,7 +689,7 @@ impl App {
     /// Race over ends `RaceFrame` (0x415D17) and the session loop restarts the race as its replay: after a tick,
     /// the automatic replay when [`App::simulate`] asked for it. The windowed frame stops its catch-up loop
     /// on `true`, a scripted run's iteration goes on to its own checks.
-    pub(crate) fn start_auto_replay_if_due(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn start_auto_replay_if_due(&mut self, event_loop: &LoopCtl) -> bool {
         if !self.auto_replay_due {
             return false;
         }
@@ -699,24 +700,24 @@ impl App {
     /// The session loop's "play it (again)" arm (0x4B6EF4…0x4B6F18): `REPLAY = 2`, `[0x5E99F4] = 2`,
     /// `[0x657428] = 0`, back to 0x4B6D9F. `pages` is whether the replay's `0x426A80(1)` queues the
     /// result pages — not after the bar's restart, which set `[0x60CA10]` (0x426C1C).
-    pub(crate) fn replay_again(&mut self, event_loop: &ActiveEventLoop, pages: bool) {
+    pub(crate) fn replay_again(&mut self, event_loop: &LoopCtl, pages: bool) {
         let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else { return };
         if let Some(r) = self.replay.stream.as_mut() {
             r.replay_in_place();
         }
         tracing::info!(tick = self.tick, "automatic replay (0x4B6EFB): the race again from the recorded stream");
         let results = self.results.take();
-        let hud_records = self.hud_records.take();
+        let hud_records = self.hud_state.hud_records.take();
         let mission_result = self.mission_result.take();
         let replay_saved = self.replay.saved;
         self.stop_race_audio();
         self.paused = false;
         // `[0x606AC8]` runs on through the pass (`hud_clock_base`)
-        self.hud_clock_base += self.tick as f64;
+        self.hud_state.hud_clock_base += self.tick as f64;
         self.tick = 0;
         self.race_pass = true;
-        self.start_race(renderer, window, event_loop);
-        self.hud_records = hud_records;
+        self.start_race(renderer, Some(window), event_loop);
+        self.hud_state.hud_records = hud_records;
         self.mission_result = mission_result;
         self.replay.saved = replay_saved;
         self.results = results.map(|r| RaceResults { opened: self.tick, congrats: pages, ..r });
@@ -724,7 +725,7 @@ impl App {
             self.open_result_pages();
         } else {
             // `[0x60CA10]`: nothing queued (0x426C1C), the flag cleared (0x426C6C)
-            self.pages.page = self.result_pages().len() as u8;
+            self.hud_state.pages.page = self.result_pages().len() as u8;
         }
         tracing::info!(pages = ?self.result_pages(), queued = pages, "result pages over the replay (0x426A80(1))");
     }

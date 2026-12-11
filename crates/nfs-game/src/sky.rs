@@ -41,6 +41,7 @@
 
 use glam::Vec3;
 use nfs_assets::track::TrackAssets;
+use nfs_math::portable::TWO_PI_IMAGE;
 use nfs_renderer::{DrawItem, MaterialDesc, MaterialId, MeshData, MeshId, Renderer, Vertex};
 
 pub struct Sky {
@@ -61,8 +62,13 @@ pub struct Sky {
     track_c: Vec<(i32, u8)>,
     /// `[this+0x50]`: the slice of the last pass's eye (0x45D598)
     slice: i32,
+    /// ENHANCEMENT ENH-LIVETEX: the GPU textures made from the sky pack's entries (original id, entry name) and the HD twins next to them
+    hd_bases: Vec<(nfs_renderer::TextureId, String)>,
+    hd: Option<crate::world::HdSet>,
     /// `[this+0x38…+0x40]`: the last pass's eye (0x45D562…0x45D579)
     eye: Vec3,
+    /// `[this+0x60]`: 1 from the constructor (0x45D827), flipped by `I_HORIZON` ([`Self::toggle_horizon`])
+    horizon: bool,
 }
 
 /// 0x45A9E0(slice) over the `+0x655C` track (0x45A970): the byte of the key pair `b`, `b + 1` with
@@ -294,7 +300,7 @@ struct StageParams {
 impl StageParams {
     fn of(layer: Option<&nfs_formats::sky::SkyLayer>, move_ratio: f32) -> Self {
         let Some(l) = layer else { return Self::default() };
-        let th = (-l.wind_direction / 360.0) as f64 * 6.28318452835083;
+        let th = (-l.wind_direction / 360.0) as f64 * TWO_PI_IMAGE;
         let k = l.wind_speed * 0.00025;
         let inv = |x: f32| if x != 0.0 { 1.0 / x } else { 0.0 };
         // det-allow: sky drawing only (PORT-DEVIATIONS D1: drawing sites keep std)
@@ -631,7 +637,7 @@ impl Lightning {
         self.end = self.time.wrapping_add(((r + 1.0) * 60.0).round_ties_even() as i32 as u32);
         let d = ((rand01(fe) * [0.2f32, 0.1, 0.1][self.mode] + [0.4f32, 0.3, 0.2][self.mode]) * half) as f64;
         let turn = rand01(fe);
-        let a = turn as f64 * 6.28318452835083;
+        let a = turn as f64 * TWO_PI_IMAGE;
         // det-allow: sky drawing only (PORT-DEVIATIONS D1: drawing sites keep std)
         let (s, c) = ((a.sin() * d) as f32, (a.cos() * d) as f32);
         // 0x45CE29…0x45CE38: `fstp` the f32 `turn · 65535`, then `fistp` (to nearest)
@@ -730,7 +736,7 @@ fn layer_grid(ring: &nfs_formats::sky::SkyRing, scale: f32, a: f32, b: f32, colo
     let mut m = MeshData::default();
     let side = ring.radius;
     let cell = side / N as f32;
-    let t = (ring.angle_turns as f64 * 6.28318452835083) as f32;
+    let t = (ring.angle_turns as f64 * TWO_PI_IMAGE) as f32;
     // det-allow: sky drawing only (PORT-DEVIATIONS D1: drawing sites keep std)
     let (c, sn) = (t.cos(), t.sin());
     for i in 0..=N {
@@ -784,7 +790,7 @@ fn horizon_ring_quad(bin: &nfs_formats::sky::SkyBin, q: usize, y0: f32, y1: f32,
     // the second set's top-right corner (0x459DDB)
     let top_right = if q >= 16 { (k + 1) % 16 } else { c[1] };
     let p = |j: usize| {
-        let az = ((bin.ring_turn + (k + j) as f32 * 0.0625) as f64 * 6.28318452835083) as f32;
+        let az = ((bin.ring_turn + (k + j) as f32 * 0.0625) as f64 * TWO_PI_IMAGE) as f32;
         // det-allow: sky drawing only (PORT-DEVIATIONS D1: drawing sites keep std)
         (az.sin() * RING_RADIUS, az.cos() * RING_RADIUS)
     };
@@ -800,15 +806,46 @@ fn horizon_ring_quad(bin: &nfs_formats::sky::SkyBin, q: usize, y0: f32, y1: f32,
 }
 
 impl Sky {
+    /// ENHANCEMENT ENH-LIVETEX: bring the sky's HD twins in line with E41's level (see `TrackWorld::sync_hd`): E41 off - nothing; a scale
+    /// that is not the resident one - that pack's twins are loaded next to the originals and replace the old ones.
+    pub fn sync_hd(&mut self, r: &mut Renderer, track: &TrackAssets) {
+        let Some(scale) = crate::world::hd_scale_wanted(r) else { return };
+        if self.hd.as_ref().is_some_and(|h| h.scale == scale) {
+            return;
+        }
+        let Some(pack) = crate::world::hd_pack_for(r, track) else { return };
+        let jobs: Vec<crate::world::HdJob<'_>> = self
+            .hd_bases
+            .iter()
+            .filter_map(|(id, name)| {
+                let t = track.sky_textures.iter().find(|t| t.name == *name)?;
+                Some(crate::world::HdJob { base: *id, key: nfs_assets::hdpack::key_sky(&track.name, &t.name), orig: t, alpha: nfs_renderer::MipAlpha::Blend })
+            })
+            .collect();
+        let known: Vec<String> = track.sky_textures.iter().map(|t| nfs_assets::hdpack::key_sky(&track.name, &t.name)).collect();
+        let set = crate::world::upload_hd_twins(r, pack, &jobs, &known, "sky");
+        crate::world::replace_hd_set(r, &mut self.hd, set);
+    }
+
     /// `level` is `SKYRENDERING` (`[0x657D9C]`, `Graphics.SkyRendering`).
     /// `fe` is 0x538040's state: the UV object's jitter draws from it as it is made (0x45F3C0).
     pub fn upload(r: &mut Renderer, track: &TrackAssets, level: usize, fe: &mut crate::opponents::FeRng) -> Option<Self> {
         let find = |n: &str| track.sky_textures.iter().find(|t| t.name.trim() == n);
-        fn tex(r: &mut Renderer, t: &nfs_assets::texture::TextureImage) -> nfs_renderer::TextureId {
-            r.upload_texture_mips(t.width, t.height, &t.mips)
-        }
+        // ENHANCEMENT E41 / ENH-LIVETEX: «текстуры» x2 / x4 — the horizon mountains (`horz`, `hor<n>`) and the cloud layers have a pack twin
+        // where the pack has one (`sky/<track>/<entry>`): both are sampled by NORMALIZED UVs (the ring's tile fractions of the strip,
+        // `segment_uv`; the cloud grid's `j / a`, `i / b`), so the bigger texture changes nothing else. Every other entry of the sky pack
+        // is a colour map read on the CPU (never a GPU texture). The originals are uploaded as master does (`bases` lists them for the twins);
+        // E41 off / no pack: master's call, no file looked up.
+        let bases: std::cell::RefCell<Vec<(nfs_renderer::TextureId, String)>> = std::cell::RefCell::new(Vec::new());
+        let tex = |r: &mut Renderer, t: &nfs_assets::texture::TextureImage| -> nfs_renderer::TextureId {
+            let id = r.upload_texture_mips(t.width, t.height, &t.mips);
+            if !t.mips.is_empty() {
+                bases.borrow_mut().push((id, t.name.clone()));
+            }
+            id
+        };
         let mut parts = Vec::new();
-        let sky_mat = |r: &mut Renderer, texture, blend, blend_pair, clamp: bool| r.create_material(MaterialDesc { texture, alpha_blend: blend, cull_back: false, depth_test: false, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair, clamp: [clamp; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false });
+        let sky_mat = |r: &mut Renderer, texture, blend, blend_pair, clamp: bool| r.create_material(MaterialDesc { texture, alpha_blend: blend, cull_back: false, depth_test: false, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair, clamp: [clamp; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false, reflect: nfs_renderer::Reflect::NONE });
 
         let file = nfs_formats::sky::SkyFile::parse(&track.sky_params.join("\n")).ok();
         // the blocks of the `SKYRENDERING` level (0x45D8F0 → 0x45FB80, `SkyFile::for_level`) — none
@@ -947,7 +984,12 @@ impl Sky {
         let lightning = track.sky_bin.as_ref().map(|b| Lightning::new(b, find("ltmp")));
         let ring_turn = track.sky_bin.as_ref().map_or(0.0, |b| b.ring_turn);
         let track_c = track.sky_bin.as_ref().map(|b| b.track_c.clone()).unwrap_or_default();
-        if parts.is_empty() { None } else { Some(Self { parts, grids, blend, last_tick: None, jitter, lightning, ring_turn, track_c, slice: 0, eye: Vec3::ZERO }) }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut sky = Self { parts, grids, blend, last_tick: None, jitter, lightning, ring_turn, track_c, slice: 0, eye: Vec3::ZERO, hd_bases: bases.into_inner(), hd: None, horizon: true };
+        sky.sync_hd(r, track);
+        Some(sky)
     }
 
     /// The layers' update (0x45D030 → each layer's slot 0 → 0x45F0A0): `t` from the `.bin`'s track
@@ -1012,7 +1054,7 @@ impl Sky {
                 g.offset = [(g.offset[0] + p.wind[0] * ticks).rem_euclid(1.0), (g.offset[1] + p.wind[1] * ticks).rem_euclid(1.0)];
             } else if g.parallax_on {
                 // the camera turned by minus the grid's angle (0x45D086…0x45D12A)
-                let a = -(g.angle as f64 * 6.28318452835083) as f32;
+                let a = -(g.angle as f64 * TWO_PI_IMAGE) as f32;
                 // det-allow: sky drawing only (PORT-DEVIATIONS D1: drawing sites keep std)
                 let (c, s) = (a.cos(), a.sin());
                 let x = c * camera_pos.x + s * camera_pos.z;
@@ -1047,6 +1089,28 @@ impl Sky {
         self.lightning.as_mut().and_then(|l| l.thunder.take())
     }
 
+    /// **`I_HORIZON`** (F12; `RaceFrame` 0x4159A2…0x4159C4, with the pause off, `[0x606A90]` == 0): on the
+    /// sky manager 0x45DD80 returns, `[+0x60]` set → **0x45DBB0**: cleared, and `[0x627E1C]` — the colour
+    /// record the race views clear to (0x468C5A / 0x468DDC → 0x459A70) — set by **0x4599E0**, which walks
+    /// down from record **0** (so record 0); clear → **0x45DB90**: set, and the record by **0x459A20**, the
+    /// walk from `SKYRENDERING` `[0x657D9C]` that 0x459950 made at the build. So with the horizon off the
+    /// cloud layers are left out (the ring and the sun stay, [`Self::draw_items`]) and the frame clears to
+    /// record 0's colour ([`Self::colour_level`]). The constructor sets it again for the next race.
+    pub fn toggle_horizon(&mut self) {
+        self.horizon = !self.horizon;
+    }
+
+    /// Whether the horizon is on (`[this+0x60]`).
+    pub fn horizon(&self) -> bool {
+        self.horizon
+    }
+
+    /// The colour record level the race views clear to: `SKYRENDERING`'s (`level`) with the horizon on,
+    /// record 0's walk with it off (0x4599E0 / 0x459A20, [`Self::toggle_horizon`]).
+    pub fn colour_level(&self, level: usize) -> usize {
+        if self.horizon { level } else { 0 }
+    }
+
     /// Draw items centred on the camera, in metres: the sky pass 0x45D4F0 moves the camera's eye to
     /// the origin (0x45D63D…0x45D679, `0x466220` with `(0, 0, 0)`; the eye back at 0x45D794) and sets
     /// the view's planes to 0.15 / 700 (0x45D501…0x45D51D → 0x467120), so the grid and the ring are
@@ -1073,13 +1137,14 @@ impl Sky {
     /// Forest's flagged stretches the layers are left out while the camera looks level, the ring
     /// alone behind the trees. So the mirror (`+0x12C` 1) shows the ring and the sun, no layer.
     /// `[this+0x60]` is 1 from the constructor (0x45D827); only the `I_HORIZON` key (input bit 0x10,
-    /// 0x4159A3…0x4159C4 → 0x45DBB0 / 0x45DB90) flips it, and `fe.txt` leaves that key unbound
-    /// (`controls.md` §4.170), so it stays 1.
+    /// 0x4159A3…0x4159C4 → 0x45DBB0 / 0x45DB90) flips it — F12, which 0x411760 binds at every race
+    /// start (`[0x5E9928]` = 0x5803; `controls.md` §4.170.2) — [`Self::toggle_horizon`].
+    /// *(Corrected 2026-11-17, ISS4-KEYS: this said `fe.txt` leaves the key unbound, so it stays 1.)*
     pub fn draw_items(&self, view: &SkyView, after_sun: bool) -> impl Iterator<Item = DrawItem> + '_ {
         let t = glam::Mat4::from_translation(view.eye);
         const UNLIT: nfs_renderer::LayerLight = nfs_renderer::LayerLight { ambient: [1.0; 3], diffuse: [0.0; 3], direction: [0.0; 3] };
         let (lo, hi) = ring_window(view.heading(), self.ring_turn);
-        let layers = view.main && ((view.up_row_y() as f64) < 0.95 || !track_c_flag(&self.track_c, self.slice));
+        let layers = self.horizon && view.main && ((view.up_row_y() as f64) < 0.95 || !track_c_flag(&self.track_c, self.slice));
         self.parts
             .iter()
             .filter(move |p| p.3 == after_sun)

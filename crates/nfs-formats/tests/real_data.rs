@@ -11,27 +11,7 @@ use nfs_formats::{
     sim::CarSim,
 };
 use std::path::PathBuf;
-
-fn game_root() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("NFS5_GAME_PATH") {
-        return Some(PathBuf::from(p));
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let p = home.join("Games/NFS-Porsche-Unleashed/game_info/data");
-    p.join("GameData").is_dir().then_some(p)
-}
-
-macro_rules! need_game {
-    () => {
-        match game_root() {
-            Some(r) => r,
-            None => {
-                eprintln!("skipping: original game data not found");
-                return;
-            }
-        }
-    };
-}
+use nfs_devdata::{dev_game_root as game_root, need_game};
 
 #[test]
 fn refpack_roundtrip_sizes() {
@@ -98,6 +78,46 @@ fn crp_articles() {
     let arts = c.articles(&d).unwrap();
     assert_eq!(arts.len(), 115);
     assert_eq!(arts[0].parts.len(), 45);
+}
+
+/// Every corner of every shipped car primitive names a vertex and a uv inside its stream windows. A
+/// `pr` with a lone `uI` array runs its vertices per corner and indexes its uvs (each index array
+/// binds the slot of its own tag, 0x44A363…0x44A384): the 901's `Handle` at LOD 3 is one, six corners
+/// over four uvs. Read as a lone `vI` it had no corners of its own and its uvs ran per corner past the
+/// window (the dark wedge on the Carrera RS 2.7's door handle at LOD 3).
+#[test]
+fn car_primitive_corners_stay_in_their_windows() {
+    let r = need_game!();
+    let (mut lone_uv, mut prims) = (0, 0);
+    for e in std::fs::read_dir(r.join("GameData/CarModel")).unwrap().flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("crp")) != Some(true) {
+            continue;
+        }
+        let raw = std::fs::read(&p).unwrap();
+        let d = refpack::maybe_decompress(&raw).unwrap();
+        let c = Crp::parse(&d).unwrap();
+        for a in c.articles(&d).unwrap() {
+            let g = c.article_geometry(&d, &a).unwrap();
+            for q in &g.primitives {
+                prims += 1;
+                let corners = if q.vertex_indices.is_empty() { q.uv_indices.len().max(q.positions.len()) } else { q.vertex_indices.len() };
+                if q.vertex_indices.is_empty() && !q.uv_indices.is_empty() {
+                    lone_uv += 1;
+                    assert_eq!(q.uv_indices.len(), q.positions.len(), "{} {}: a lone uI runs one corner per vertex", p.display(), g.name);
+                }
+                for k in 0..corners {
+                    let v = if q.vertex_indices.is_empty() { k } else { q.vertex_indices[k] as usize };
+                    let u = if q.uv_indices.is_empty() { k } else { q.uv_indices[k] as usize };
+                    assert!(v < q.positions.len(), "{} {} lod {}: vertex {v} of {}", p.display(), g.name, q.lod, q.positions.len());
+                    if !q.uvs.is_empty() {
+                        assert!(u < q.uvs.len(), "{} {} lod {}: uv {u} of {}", p.display(), g.name, q.lod, q.uvs.len());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(lone_uv, 132, "lone-uI primitives over {prims}");
 }
 
 /// Every shipped car material carries `R3DLightLayer`'s block (`lighting.md` §6): the exterior on
@@ -517,6 +537,13 @@ fn sky_definitions() {
     assert_eq!(f.for_level(0).len(), 2);
     // its one `HIGH` block is `ADDITIVE`, which builds no level
     assert!(f.for_level(2).is_empty());
+    // SHADOW-OVERCAST: only Industrial's layers cover the sun ("Does this layer block the sun" YES in both blocks; every other file NO)
+    let covering: Vec<String> = files
+        .iter()
+        .filter(|p| nfs_formats::sky::SkyFile::parse(&String::from_utf8_lossy(&std::fs::read(p).unwrap())).unwrap().blocks_the_sun())
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    assert_eq!(covering, ["industrial.txt"]);
 }
 
 /// `BndP` gives every car the same body: a wheel-contact quad on the ground, two end boxes and a

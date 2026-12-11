@@ -104,6 +104,14 @@ impl App {
             o.trim.package = ((o.trim.package as i32 + delta).rem_euclid(n_pkg)) as u8;
             return;
         }
+        // the car set-up screen's 17 `FEFloatRangeAccessor`s: the arrow's `step` is added to the
+        // accessor's index and the car takes `index · step + min` (0x4C6CFF, 0x4BC240, 0x4F14B0)
+        if let Some(k) = nfs_game::career::CAR_SETUP_NAMES.iter().position(|n| *n == base) {
+            if let Some(o) = self.garage_car_mut() {
+                o.step_setup(k, delta);
+            }
+            return;
+        }
         if let Some((v, lo, hi)) = self.range_value(base).filter(|_| !base.starts_with("Audio.")) {
             let key = RANGE_ACCESSORS.iter().find(|(n, ..)| *n == base).map(|(_, k, ..)| *k).unwrap_or_default();
             // **one index per press.** An int range is a list of `max − min + 1` entries
@@ -114,6 +122,10 @@ impl App {
             // ±1. So the volume sliders move by one of 128 steps, not by a twentieth of the range
             // as this port used to assume.
             self.choices.insert(key.to_string(), (v + delta).clamp(lo, hi) as usize);
+            return;
+        }
+        // ENHANCEMENT framework: an `Enh.<token>` row flips its switch
+        if base.starts_with(nfs_game::enhanced::ACCESSOR_PREFIX) && self.enh_step(base, delta) {
             return;
         }
         if let Some((cur, options)) = self.choice_index(base) {
@@ -174,7 +186,7 @@ impl App {
         if base == "Graphics.Resolutions" {
             let n = self.resolution_list().len();
             self.fe.resolution_sel = (self.fe.resolution_sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
-            self.apply_resolution();
+            self.pick_resolution();
             return;
         }
         // `zMergedList.Car`'s step over both lists (0x4BC690 wraps over `A.count + B.count`, the
@@ -199,6 +211,17 @@ impl App {
             && let Some(n) = self.net.session.as_mut()
         {
             n.step_player(delta);
+            return true;
+        }
+        if matches!(base, "Comms.ServerList" | "Comms.GamesList") && self.internet_session() {
+            let servers = base == "Comms.ServerList";
+            if let Some(n) = self.net.session.as_mut() {
+                let len = if servers { n.server_rows().len() } else { n.game_rows().len() }.max(1);
+                if let Some(i) = n.internet_mut() {
+                    let s = if servers { &mut i.sel_server } else { &mut i.sel_game };
+                    *s = ((*s as i32 + delta).rem_euclid(len as i32)) as usize;
+                }
+            }
             return true;
         }
         if let Some(l) = self.net.lobby.as_mut() {
@@ -407,6 +430,7 @@ impl App {
         if name.eq_ignore_ascii_case("chronicle") {
             self.fe.chronicle_year_idx = None;
             self.fe.chronicle_slider_drag = None;
+            self.fe.carsetup_slider_drag = None;
         }
         // The bar's own construction (0x4D7E70, called at 0x4D39C4) precedes the first layout's
         // (0x4D67D0, both in 0x4D3420's preamble — `RE/notes/layouts.md`'s "The loading steps"),
@@ -452,14 +476,17 @@ impl App {
                 }
                 self.fe.layout_sel = 0;
                 self.fe.layout_nav_used = false;
+                self.fe.pad_target = None;
+                self.fe.pad_serial = self.fe.pad_serial.wrapping_add(1);
                 self.fe.layout_open_combo = None;
                 // a freshly opened screen needs the device list before its first draw, not after
-                let (pads, dz) = (self.fe_pads(), Self::fe_deadzone());
+                let pads = self.fe_pads();
+                if let Some(dz) = Self::fe_deadzone() {
+                    self.fe.deadzone[0] = dz;
+                }
                 if let Some(l) = self.fe.layout_preview.as_mut() {
                     l.set_pads(pads, self.fe.pads_sel);
-                    if let Some(dz) = dz {
-                        l.set_deadzone_values(0, dz);
-                    }
+                    l.set_deadzone_all(self.fe.deadzone.clone());
                 }
                 self.fe_bind_screen(name);
                 // 0x4D1BD0 on every open: a room named differently goes out (slot 0x7C); the
@@ -575,11 +602,14 @@ impl App {
     /// The callback-list object `[fe+0xE0]` deleted (0x4D2570 0x4D2763…0x4D2794, after 0x4D1BD0
     /// sent it out because the bottom layer's screen names another list): the destructors of the
     /// join screen's list (**0x50A260**, [`Self::net_join_screen_gone`]) and of the two victory
-    /// lists (**0x506C30** / **0x51A690**: the back lock is lifted).
+    /// lists (**0x506C30** / **0x51A690**: the back lock is lifted), and of the set-up screen's
+    /// (**0x4F1A00**: the commit 0x4F14B0).
     pub(crate) fn fe_list_gone(&mut self, list: &str) {
         match list {
             "ID_COMMSJOINSCREEN" => self.net_join_screen_gone(),
             "ID_VICTORYSCREEN" | "ID_FDVICTORYSCREEN" => self.fe_back_lock(false),
+            // the set-up screen's destructor 0x4F1A00 commits the sliders (0x4F14B0 at 0x4F1A09)
+            "ID_CARSETUP" => self.carsetup_commit(),
             _ => {}
         }
     }
@@ -622,6 +652,10 @@ impl App {
         // the four screens whose `callbacklist=` is a comms one need a browsing socket
         // a browsing socket is only wanted while looking for a game; once a session is
         // open the lobby screens read from it instead
+        // `serverlist` (0x50B320) re-opens the link to the entry server when a lobby link is there
+        if name.eq_ignore_ascii_case("serverlist") {
+            self.serverlist_arrival();
+        }
         self.net.lobby = match is_network_layout(name) && self.net.session.is_none() {
             true => netplay::Lobby::open(&self.player_name)
                 .map_err(|e| tracing::warn!(error = %e, "cannot open a browsing socket"))
@@ -675,6 +709,7 @@ impl App {
         self.bind_player_buttons();
         self.bind_parts_buttons();
         self.bind_mergedlist_panel();
+        self.bind_internet_button();
         self.bind_showcase_pictures();
         self.bind_track_maps();
         self.bind_player_pictures();
@@ -731,9 +766,166 @@ impl App {
         self.fe.layout_name = Some(n.clone());
         self.fe.layout_sel = 0;
         self.fe.layout_nav_used = false;
+        self.fe.pad_target = None;
+        self.fe.pad_serial = self.fe.pad_serial.wrapping_add(1);
         self.fe.layout_open_combo = None;
         self.fe_bind_screen(&n);
         self.fe_apply_music();
         self.bind_bottom_bar();
     }
+
+    /// The screen object of layer `i`: the top one is `layout_preview`, the others
+    /// `layout_under` (bottom first).
+    fn fe_layer_screen_mut(&mut self, i: usize) -> Option<&mut nfs_game::layout::LayoutScreen> {
+        if i + 1 == self.fe.nav.layers.len() {
+            self.fe.layout_preview.as_mut()
+        } else {
+            self.fe.layout_under.get_mut(i).map(|(_, u)| u)
+        }
+    }
+
+    /// Keep [`FeState::base_pending`] in step with the bottom layer's `+4` — the screen object
+    /// 0x4E0F90 made for it, read for its attributes only.
+    pub(crate) fn fe_base_pending_sync(&mut self) {
+        let want = self.fe.nav.layers.first().and_then(|l| l.pending.clone());
+        if self.fe.base_pending.as_ref().map(|(n, _)| n) == want.as_ref() {
+            return;
+        }
+        self.fe.base_pending =
+            want.and_then(|n| nfs_game::layout::LayoutScreen::screen_attrs(&self.paths, &n).map(|e| (n, e)));
+    }
+
+    /// An attribute of the bottom layer's **pending-else-current** screen (`[[[fe+0xD8]]]`'s `+4`,
+    /// else its `+0`: 0x4D1BDA…0x4D1BEB, 0x4D26E7…0x4D26F8) — what the room, the background and
+    /// the music follow.
+    pub(crate) fn fe_base_attr(&self, key: &str) -> Option<String> {
+        let pending = self.fe.nav.layers.first().and_then(|l| l.pending.as_deref());
+        match &self.fe.base_pending {
+            Some((n, e)) if pending == Some(n.as_str()) => e.get(key).map(str::to_string),
+            _ => self.fe_base_layout()?.layout.screen()?.get(key).map(str::to_string),
+        }
+    }
+
+    /// **Slot 0x7C** (0x4E09C0) on layer `i`'s screen: it starts going out, and the tick swaps or
+    /// pops once it is down. The background goes with it only when the screen is the bottom
+    /// layer's and the one that replaces it names another (0x4D1BD0's compare, 0x4D1BF7…0x4D1C44,
+    /// on `data.screen` — slot 0x84 0x4E0AD0 answers `ID_SCREEN` for an empty one); else the
+    /// original's one background object is not touched.
+    pub(crate) fn fe_layer_out(&mut self, i: usize) {
+        let next_bg = if i == 0 { self.fe.base_pending.as_ref().map(|(_, e)| background_name(e.get("screen"))) } else { None };
+        let Some(l) = self.fe_layer_screen_mut(i) else { return };
+        let background = next_bg.is_none_or(|n| n != background_name(l.background_id()));
+        l.transition_out_screen(background);
+        tracing::debug!(layer = i, background, "front end: a screen goes out (slot 0x7C)");
+    }
+
+    /// **0x4D1BD0** after an open or a back (0x4D23DA, 0x4D2552): the room object goes out when
+    /// the bottom layer's pending-else-current screen names another (0x4D1CA7…0x4D1CF4), and the
+    /// music follows that screen (0x4D1CFC…) — at the open, not when the swap comes. The callback
+    /// list and the background are swapped with the screen ([`Self::fe_swap_in`]).
+    pub(crate) fn fe_manager_refresh(&mut self) {
+        if let (Some((r, t)), Some(want)) = (self.fe.room_obj, self.fe_screen_room())
+            && r.id != want.id
+            && !matches!(t, nfs_game::layout::Transition::Out { .. })
+        {
+            self.fe.room_obj = Some((r, nfs_game::layout::Transition::Out { frames: nfs_game::layout::TRANS_DELAY_FRAMES, ms: 0 }));
+        }
+        self.fe_apply_music_pattern();
+    }
+
+    /// The layers' part of the front end's tick **0x4D2570**, run once a frame:
+    ///
+    /// * a layer whose screen is down (0x4E0E10, its out over) takes its `+4`: the old screen's
+    ///   slot 0x70 (`NOTINUSE`), the new one's 0x74 / 0x6C / 0x78 — built, in use, coming in —
+    ///   then 0x4D61A0 and the bottom bar's 0x4D81C0 (0x4D2597…0x4D25DC);
+    /// * a top layer left with neither screen is popped and the one under it uncovered
+    ///   (0x4D263C…0x4D26E2), which may itself be down (an `offset < 0` open sent both out);
+    /// * then every layer's screen advances its clock (+0x80, 0x4D25EB), bottom first.
+    ///
+    /// Only the top layer swaps here: a screen under it is sent out only together with the top
+    /// one (`offset < 0`), so both are down on the same frame, and the top's pop comes first.
+    pub(crate) fn fe_layers_tick(&mut self, dt_ms: u32) {
+        loop {
+            let Some(top) = self.fe.nav.layers.len().checked_sub(1) else { break };
+            // (a layer whose screen never loaded — "layout unavailable" — has nothing to wait for)
+            let down = self.fe.nav.layers[top].going && self.fe.layout_preview.as_ref().is_none_or(|l| l.gone_out());
+            if !down {
+                break;
+            }
+            let next = self.fe.nav.swap(top);
+            self.fe_base_pending_sync();
+            tracing::debug!(layer = top, next = ?next, nav = self.fe.nav.describe(), "front end: 0x4D2570 swap");
+            match next {
+                Some(n) => {
+                    self.fe_swap_in(top, &n);
+                    break;
+                }
+                None => {
+                    // `NOTINUSE` on the way out (slot 0x70 at 0x4D25A4), then the pop
+                    if let Some(old) = self.fe.layout_preview.take() {
+                        self.fe_screen_gone(&old);
+                    }
+                    self.fe.layout_name = None;
+                    self.fe.nav.pop_empty();
+                    self.fe_pop_under();
+                }
+            }
+        }
+        for (_, u) in self.fe.layout_under.iter_mut() {
+            u.advance_transition(dt_ms);
+        }
+        if let Some(l) = self.fe.layout_preview.as_mut() {
+            l.advance_transition(dt_ms);
+        }
+    }
+
+    /// The swap on the top layer `i` (0x4D25A0…0x4D25DC): the screen that went out is destroyed
+    /// (`NOTINUSE`, slot 0x70) and `name` is built and shown in its place (`open_layout`: slots
+    /// 0x74 / 0x6C / 0x78, the bottom bar). On the bottom layer, a background of the same name
+    /// is the one object kept from the old screen (0x4D1BD0 never sent it out).
+    ///
+    /// APPROXIMATION (one frame): a background or callback list of another name is its own object
+    /// in the original, sent out by 0x4D1BD0 with the screen; its out ends on the same tick as the
+    /// screen's, and 0x4D2570 deletes it and makes the next one (0x4D2717…0x4D2841) on that tick —
+    /// one tick before the layer loop swaps the screen (0x4D2597, the next tick). The port keeps
+    /// both with the screen, so the new background comes in, and the old list's destructor and the
+    /// new one's constructor run (`open_layout` → `fe_apply_music`), one frame later than there.
+    fn fe_swap_in(&mut self, i: usize, name: &str) {
+        let mut kept = None;
+        if let Some(mut old) = self.fe.layout_preview.take() {
+            if i == 0 {
+                let new_bg = nfs_game::layout::LayoutScreen::screen_attrs(&self.paths, name).map(|e| background_name(e.get("screen")));
+                if new_bg.is_some_and(|b| b == background_name(old.background_id())) {
+                    kept = old.take_background();
+                }
+            }
+            self.fe_screen_gone(&old);
+        }
+        self.open_layout(name);
+        if let (Some(b), Some(l)) = (kept, self.fe.layout_preview.as_mut()) {
+            l.keep_background(b);
+        }
+    }
+
+    /// **TEST GLUE** — run the front end's tick until no screen is going out, as a player waits
+    /// for the swap (every event is dropped meanwhile, 0x4D2850): the scripted keys and clicks act
+    /// on the screen that comes in, not on the one going out.
+    pub(crate) fn fe_settle_outs(&mut self) {
+        for _ in 0..240 {
+            if !self.fe.nav.any_going() {
+                break;
+            }
+            self.fe_room_tick(16);
+            self.fe_layers_tick(16);
+            if let Some(b) = self.fe.layout_bottom.as_mut() {
+                b.advance_transition(16);
+            }
+        }
+    }
+}
+
+/// A screen's `data.screen` as its slot 0x84 answers it — **0x4E0AD0** gives `ID_SCREEN`
+/// (0x5D9B5C) for an empty value — the name 0x4D1BD0 compares backgrounds by.
+fn background_name(s: Option<&str>) -> String {
+    s.filter(|s| !s.is_empty()).unwrap_or("ID_SCREEN").to_string()
 }

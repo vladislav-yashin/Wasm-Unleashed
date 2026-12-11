@@ -1,4 +1,4 @@
-//! The winit event handlers: window events, the intro's event path and the application handler.
+//! The window's event handlers (`nfs-window`, SDL): window events, the intro's event path and the application handler.
 
 use crate::*;
 use super::fe_callbacks::InputReturn;
@@ -6,13 +6,13 @@ use super::fe_callbacks::InputReturn;
 impl App {
     /// The window's events while the start-up movies play: the player reads the keyboard ring for
     /// Esc (0x55FF60) and the mouse's buttons (0x5372A0(6)); nothing else is listening yet.
-    fn intro_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+    fn intro_event(&mut self, event_loop: &LoopCtl, event: WindowEvent) {
         let Some(run) = self.intro.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => run.renderer.resize(size.width, size.height),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
-                run.key(event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape));
+                run.key(event.logical_key == nfs_window::keyboard::Key::Named(nfs_window::keyboard::NamedKey::Escape));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let i = match button {
@@ -43,7 +43,7 @@ impl App {
                     }
                     self.intro_done = Some((run.window, run.renderer));
                     self.resume_inner(event_loop);
-                    // the window outlives the movies, so winit sends no first redraw of its own
+                    // the window outlives the movies, so the loop sends no first redraw of its own
                     // for the front end — without this request the loading still stays forever
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -57,26 +57,26 @@ impl App {
     /// A key on the pause menu (PORT-DEVIATION D10: the arrows and Enter, and a standard pad's
     /// d-pad / left stick and A, pick and answer its buttons; `HButtonVisual` picks by the cursor
     /// only, 0x41B3BA…0x41B3CE).
-    pub(crate) fn pause_menu_key(&mut self, key: MenuKey, event_loop: &ActiveEventLoop) {
+    pub(crate) fn pause_menu_key(&mut self, key: MenuKey, event_loop: &LoopCtl) {
         match key {
-            MenuKey::Up | MenuKey::Left => match self.pause_confirm.as_mut() {
+            MenuKey::Up | MenuKey::Left => match self.hud_state.pause_confirm.as_mut() {
                 Some(c) => *c = 0,
-                None => self.pause_sel = self.pause_sel.saturating_sub(1),
+                None => self.hud_state.pause_sel = self.hud_state.pause_sel.saturating_sub(1),
             },
-            MenuKey::Down | MenuKey::Right => match self.pause_confirm.as_mut() {
+            MenuKey::Down | MenuKey::Right => match self.hud_state.pause_confirm.as_mut() {
                 Some(c) => *c = 1,
                 // PORT-DEVIATION D46: down to the photo-mode item when the menu has it
-                None => self.pause_sel = (self.pause_sel + 1).min(self.pause_items() as u8 - 1),
+                None => self.hud_state.pause_sel = (self.hud_state.pause_sel + 1).min(self.pause_items() as u8 - 1),
             },
-            MenuKey::Enter => match (self.pause_confirm, self.pause_sel) {
+            MenuKey::Enter => match (self.hud_state.pause_confirm, self.hud_state.pause_sel) {
                 (Some(0), _) => {
                     self.paused = false;
-                    self.pause_confirm = None;
+                    self.hud_state.pause_confirm = None;
                     if !self.leave_race() {
                         self.quit_game(event_loop);
                     }
                 }
-                (Some(_), _) => self.pause_confirm = None,
+                (Some(_), _) => self.hud_state.pause_confirm = None,
                 (None, 0) => self.paused = false,
                 (None, 1) => {
                     // 0x426011…0x42602B: no restart in game types 2, 4, 10 — the menu stays up
@@ -89,13 +89,15 @@ impl App {
                     // PORT-DEVIATION D46: the pause menu's photo-mode item
                     self.photo_enter();
                 }
-                _ => self.pause_confirm = Some(1),
+                _ => self.hud_state.pause_confirm = Some(1),
             },
             // PAD-END2 (D10), the pad's B: the quit question's "no", the menu's "continue"
-            MenuKey::Back => match self.pause_confirm {
-                Some(_) => self.pause_confirm = None,
+            MenuKey::Back => match self.hud_state.pause_confirm {
+                Some(_) => self.hud_state.pause_confirm = None,
                 None => self.paused = false,
             },
+            // the front end's pad keys (D54) are not the race's
+            MenuKey::Play | MenuKey::Options | MenuKey::Quit | MenuKey::TabPrev | MenuKey::TabNext | MenuKey::PageUp | MenuKey::PageDown | MenuKey::ScrollUp | MenuKey::ScrollDown => {}
         }
     }
 
@@ -111,13 +113,13 @@ impl App {
     /// PORT-DEVIATION D10 (PAD-END): the original reads only the key-down table here (no pad
     /// button reaches 0x42A3D0), so the pad's A (`MenuNav::Select`) calls this as Space — the
     /// pad could not leave a finished race otherwise.
-    pub(crate) fn race_accept(&mut self, _event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn race_accept(&mut self, _event_loop: &LoopCtl) -> bool {
         if self.vehicle.is_some() && self.net_notice.is_some() && self.net_notice_space {
             self.net_notice = None;
             self.net_notice_space = false;
             return true;
         }
-        if self.results.is_some() && (self.pages.page as usize) + 1 < self.result_pages().len() {
+        if self.results.is_some() && (self.hud_state.pages.page as usize) + 1 < self.result_pages().len() {
             self.close_results_page();
             return true;
         }
@@ -136,12 +138,12 @@ impl App {
     ///   mission's summary Y is its "race again" (0x429390);
     /// * a playback with no page up: the replay bar's cells ([`Self::pad_replay_bar_key`]);
     /// * a finished race with no page left: A leaves, as Space does.
-    pub(crate) fn pad_race_accept(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn pad_race_accept(&mut self, event_loop: &LoopCtl) -> bool {
         let keys = std::mem::take(&mut self.input.pad_menu);
         keys.into_iter().any(|k| self.pad_race_key(k, event_loop))
     }
 
-    fn pad_race_key(&mut self, k: nfs_input::MenuNav, event_loop: &ActiveEventLoop) -> bool {
+    fn pad_race_key(&mut self, k: nfs_input::MenuNav, event_loop: &LoopCtl) -> bool {
         use nfs_input::MenuNav as N;
         if self.paused {
             return false;
@@ -150,13 +152,13 @@ impl App {
             return if self.replay_save.overwrite { self.pad_overwrite_key(k) } else { self.pad_replay_save_key(k) };
         }
         let notice = self.vehicle.is_some() && self.net_notice.is_some() && self.net_notice_space;
-        let page = self.results.is_some() && (self.pages.page as usize) < self.result_pages().len();
+        let page = self.results.is_some() && (self.hud_state.pages.page as usize) < self.result_pages().len();
         if notice || page {
             return match k {
                 N::Select => self.race_accept(event_loop),
                 // `HMissionSummary`'s "race again" (0x429390 → event 3, only for a failed mission, 0x4293BB)
                 N::Alt if page
-                    && self.result_pages().get(self.pages.page as usize) == Some(&ResultPage::MissionSummary)
+                    && self.result_pages().get(self.hud_state.pages.page as usize) == Some(&ResultPage::MissionSummary)
                     && self.mission_result.is_some_and(|(passed, _)| !passed) =>
                 {
                     self.restart_race(event_loop);
@@ -171,13 +173,42 @@ impl App {
         k == N::Select && self.race_accept(event_loop)
     }
 
+    /// **The enhancements' A/B key** (ENHANCEMENT framework, PORT-DEVIATION D63): the physical **`0`** flips every
+    /// enhancement between the player's set and the original's look (`enh_toggle_all`), in a race and in the menus.
+    /// Not an original key: `0` (scan code 0x0B) is free in every table of the original — 0x411760's 25 race
+    /// bindings (Escape, Tab, F1…F12, `1`, keypad − / +, Alt+P, the arrows / Enter of `I_UP`…`I_SELECT`),
+    /// 0x51D1D0's nineteen default rows (arrows, Space, A, Z, H, L, R, C, P, W, E, T, Y, I, U, B; the AZERTY /
+    /// QWERTZ variants Q / W / Y / Z), the shipped `fe.txt` (Q, D, the `PSX_*` keys W S A D Space Enter End Del
+    /// PgDn Home LShift Ctrl, `2` — which 0x411760 overwrites), the direct key reads (Space 0x42A3D0, Tab 0x41194A,
+    /// Ctrl + Alt 0x48EEB5) and the front end's key codes (Esc, `b`, `=`, 0x4D2970) — and in the port (the race
+    /// panel's `` ` `` `[ ] , .`, photo mode's K). F1…F12 are all the original's now, so no function key is free.
+    /// `0` sits at the top row's right end, away from the arrows and the letters the car is driven with, and is on
+    /// every keyboard (a laptop has no Home / End / Pause). Since it types a digit, it is left to whatever takes
+    /// typed characters: a binding row waiting for a key, a front-end input box or dialog field, the replay-save
+    /// name (`typing_takes_keys`).
+    pub(crate) fn enh_key(&mut self, code: nfs_window::keyboard::KeyCode, pressed: bool, repeat: bool) {
+        if pressed && !repeat && code == ENH_KEY && !self.typing_takes_keys() {
+            self.enh_toggle_all();
+        }
+    }
+
+    /// Whether a typed character goes to a text field or a binding row now (the keys [`Self::enh_key`] leaves alone).
+    pub(crate) fn typing_takes_keys(&self) -> bool {
+        let layout = self.fe.layout_preview.as_ref();
+        layout.is_some_and(|l| l.focused_binding_row().is_some() || l.focused_input().is_some())
+            || self.fe.dialog.as_ref().is_some_and(|(d, _)| d.up && d.field.is_some())
+            || (self.replay_save.up && !self.replay_save.overwrite && !self.paused)
+    }
+
     /// The interface bits `RaceFrame` reads on the press (0x4138D0, the packer's ring `0x5E954C`):
-    /// the pause (bit 8), the pause orbit's steps, the HUD toggles, the sound and the music. Run on
-    /// every key event and, for a pad-bound control (PAD-HANG: Start on the pause row never reached
-    /// this code, which ran on key events only), once a race frame after `Gamepads::poll`.
-    pub(crate) fn race_interface_keys(&mut self, event_loop: &ActiveEventLoop) {
-        // `I_PAUSE` (P, or a pad's Start under D44's layout; Escape is no in-race key,
-        // `nfs_input::default_binding`): pause. The pause action (`0x4138D0(8, 1)`, 0x415170) opens the
+    /// the pause (bit 8), the pause orbit's steps, the screenshot, the HUD hide, the view distance,
+    /// the horizon, the HUD toggles and the map's zoom, the sound and the music — the keys 0x411760
+    /// binds (`nfs_input::bindings::RACE_FIXED`). Run on every key event and, for a pad-bound control
+    /// (PAD-HANG: Start on the pause row never reached this code, which ran on key events only), once
+    /// a race frame after `Gamepads::poll`.
+    pub(crate) fn race_interface_keys(&mut self, event_loop: &LoopCtl) {
+        // `I_PAUSE` (Escape, 0x411760's `[0x5E9908]` = 0x103; and a pad control on the pause row,
+        // PORT-DEVIATION D44 — the original has no pad pause): pause. The pause action (`0x4138D0(8, 1)`, 0x415170) opens the
         // pause menu (0x461740, 0x426800) only while the HUD's dialog queue is empty —
         // 0x41518C tests it with 0x426A60 first — and with a dialog up it goes to
         // 0x4151ED, which acts only in a network game (`[0x6573E8] == 3` → 0x41523A, the
@@ -187,7 +218,7 @@ impl App {
         // 0x426154 does. *(Until 2026-09-26 the port's pause key backed out of the
         // question or resumed — an approximation of a key the original does not have.)*
         // Once the pages have closed it opens the menu, whose quit leaves
-        let dialog_up = self.paused || (self.results.is_some() && self.result_pages().get(self.pages.page as usize).is_some());
+        let dialog_up = self.paused || (self.results.is_some() && self.result_pages().get(self.hud_state.pages.page as usize).is_some());
         if self.vehicle.is_some() && self.fe.race_game_type == Some(game_type::NETWORK) {
             // a network race (`[0x6573E8] == 3`): 0x415110's own rules, not the single-player pause
             if self.input.take_pressed(Action::Pause) {
@@ -199,9 +230,9 @@ impl App {
             if self.vehicle.is_some() {
                 self.paused = true;
                 // 0x4151E3 → 0x461740: the orbit's yaw and step start at 0
-                self.orbit = Orbit::default();
-                self.pause_sel = 0;
-                self.pause_confirm = None;
+                self.cam.orbit = Orbit::default();
+                self.hud_state.pause_sel = 0;
+                self.hud_state.pause_confirm = None;
             } else {
                 self.quit_game(event_loop);
             }
@@ -216,19 +247,41 @@ impl App {
         {
             for (a, step) in [(Action::RotCamCounter, 3), (Action::RotCamClock, -3), (Action::RotCamStop, 0)] {
                 if self.input.take_pressed(a) {
-                    self.orbit.step = step;
+                    self.cam.orbit.step = step;
                 }
             }
+        }
+        // `I_SCREENSHOT` (Alt+P, bit 0x0D): 0x4158A2 reads it on the press whatever the pause, before
+        // F1 (`race_shot.rs`)
+        if self.input.take_pressed(Action::Screenshot) && self.vehicle.is_some() {
+            self.race_screenshot();
         }
         // `I_TOGGLEPAUSEMENU` (F1): 0x41596E reads bit 0x0E on the press whatever the pause,
         // and 0x425750 flips `[0x60CA00]` only with a dialog up
         if self.input.take_pressed(Action::TogglePauseMenu) && self.vehicle.is_some() && self.hud_dialog_up() {
             self.hud_hidden = !self.hud_hidden;
         }
-        // the HUD toggles, read on the press in this order while the pause is off
-        // (`[0x606A90]`, 0x415982): F5 0x18, "2" 0x1C, F6 0x1A, F7 0x1B, F8 0x1F
-        // (0x4159C9…0x415A8E)
-        for a in [Action::ToggleHud, Action::CycleMap, Action::ToggleRearView, Action::ToggleMap, Action::HudTransparency] {
+        // the rest are read while the pause is off (`[0x606A90]`, 0x415982), on the press:
+        // `I_VIEWDISTANCE` (F11, bit 0x0F) → 0x44F220, `ADJUSTABLEVIEWDISTANCE` `[0x657D70]` 0 → 1 → 2 →
+        // 3 → 0, which 0x44F1A0 turns into the draw distance's factor every frame (0x468A63)
+        if self.input.take_pressed(Action::ViewDistance) && self.vehicle.is_some() && !self.paused {
+            self.view_distance = (self.view_distance + 1) % 4;
+            self.detail = super::race_stages::VIEW_DISTANCE_SCALE[self.view_distance];
+            tracing::info!(view_distance = self.view_distance, factor = self.detail, "I_VIEWDISTANCE (0x44F220)");
+        }
+        // `I_HORIZON` (F12, bit 0x10) → 0x45DBB0 / 0x45DB90 on the sky manager (`Sky::toggle_horizon`)
+        if self.input.take_pressed(Action::Horizon)
+            && self.vehicle.is_some()
+            && !self.paused
+            && let Some(sky) = self.sky.as_mut()
+        {
+            sky.toggle_horizon();
+            tracing::info!(on = sky.horizon(), "I_HORIZON (0x45DBB0 / 0x45DB90)");
+        }
+        // the HUD toggles and the map's zoom, in `RaceFrame`'s order (0x4159C9…0x415A8E): F5 0x18,
+        // Tab 0x1C, keypad − 0x1D, (`1` 0x19: 0x427AC0 answers 0, nothing), F6 0x1A, F7 0x1B, keypad
+        // + 0x1E, F8 0x1F
+        for a in [Action::ToggleHud, Action::CycleMap, Action::ZoomInMap, Action::ToggleRearView, Action::ToggleMap, Action::ZoomOutMap, Action::HudTransparency] {
             if self.input.take_pressed(a) && self.vehicle.is_some() && !self.paused {
                 self.hud_key(a);
             }
@@ -261,9 +314,42 @@ impl App {
     }
 }
 
+impl App {
+    /// **The system pointer** (`controls.md` §4.152.1). The original never shows the Windows pointer over its
+    /// window and draws its own `Pointer.fsh` shapes instead (§4.152): the window's creation 0x53BB00 calls
+    /// `SetCursor(NULL)` (0x53BC58) and, full screen (`[win+0x461]`), `ShowCursor(FALSE)` (0x53BC6A); every
+    /// activation (`WM_ACTIVATEAPP`, 0x1C, handler 0x4B0EE0 registered at 0x4B0ED1) and every display-mode set
+    /// (0x468030) calls `ShowCursor(FALSE)` until the count is negative (0x4B0F0B…0x4B0F1F, 0x4680A5…0x4680BC);
+    /// a deactivation (`WM_ACTIVATE`, 6, 0x53B050) calls `ShowCursor(TRUE)` (0x53B113), and so does the abort
+    /// box (0x565426). So: hidden while the game is the active application, in the front end, the race and the
+    /// movies alike; shown when it is not.
+    ///
+    /// **PLATFORM GLUE**: SDL's hidden cursor (`Window::set_cursor_visible(false)`) is hidden only while it is over the
+    /// window (macOS: an invisible cursor rectangle over the view; Windows: the cursor of the client area
+    /// while focused; X11 / Wayland: an invisible cursor on the window's surface), so a windowed game does not
+    /// take the pointer from the rest of the desktop. Focus lost shows it again (0x53B113), focus regained
+    /// hides it (0x4B0EE0); the process's end gives it back with the window. Port-only exceptions: the
+    /// developer text menu (`--debug-menu`), which draws no `Pointer.fsh`, keeps the pointer while it is on show,
+    /// and a scripted run (`NFS_NO_FOCUS`) never touches it.
+    pub(crate) fn sync_system_pointer(&mut self) {
+        if NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let text_menu = self.debug_menu && self.intro.is_none() && self.race.is_none() && self.fe.layout_preview.is_none();
+        let hidden = self.pace.window_focused && !text_menu;
+        if self.pointer_hidden == Some(hidden) {
+            return;
+        }
+        let Some(w) = self.window.as_ref().or(self.intro.as_ref().map(|r| &r.window)) else { return };
+        w.set_cursor_visible(!hidden);
+        self.pointer_hidden = Some(hidden);
+    }
+}
+
 impl ApplicationHandler for App {
     #[cfg(target_arch = "wasm32")]
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, _: winit::event::StartCause) {
+    fn new_events(&mut self, el: &ActiveEventLoop) {
+        let event_loop = &LoopCtl::real(el);
         crate::web::report_state(if self.intro.is_some() { "intro" } else if self.window.is_none() { "boot" } else if self.vehicle.is_some() { "race" } else { "menu" }, self.paused, self.vehicle.as_ref().map_or(0.0, |v| v.speed()), self.vehicle.is_some() && !self.hud_dialog_up());
         if let Some(window) = &self.window { crate::web::resize(window); }
         else if let Some(intro) = &self.intro { crate::web::resize(&intro.window); }
@@ -336,10 +422,14 @@ impl ApplicationHandler for App {
         if crate::web::renderer_ready() { self.resume_inner(event_loop); }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        let event_loop = &LoopCtl::real(el);
+        // the loop pumps SDL once for the window and the pads: the pads' events come through `sdl_event`
+        #[cfg(not(target_arch = "wasm32"))]
+        self.gamepads.events_from_loop();
         // `self.window` stays `None` for as long as the intro plays (`resume_inner`'s intro branch
-        // returns before setting it) — a second `resumed` (winit's own contract allows more than
-        // one on a suspend/resume platform) during the movies would otherwise fall through to
+        // returns before setting it) — a second `resumed` (a suspend/resume platform's loop can send
+        // more than one) during the movies would otherwise fall through to
         // `resume_inner`'s `None` arm and build a second window under the first's nose. Tooling
         // hardening only, not a game rule: the original has no such lifecycle to diverge from.
         if self.window.is_some() || self.intro.is_some() {
@@ -351,12 +441,25 @@ impl ApplicationHandler for App {
     /// The process ends inside a leave's wait: finish it here (the original's wait blocks, so nothing ends
     /// before it).
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // PLATFORM GLUE: Cmd+Q, the Dock's Quit, a log-out — the host ends the program without a
+        // window event; on the front end that is the quit, which saves (0x4D52EA, `fe_quit_save`).
+        // A scripted run's own exits are tooling, not a quit: they save nothing.
+        if !NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed) && self.glue.autotest.is_none() {
+            self.host_quit_save();
+        }
         // PORT-DEVIATION D46: a photo-mode still still being written
         self.photo.finish_writers();
+        #[cfg(not(target_arch = "wasm32"))]
         while !self.net.leaving.is_empty() {
             self.net_leaving_step();
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// The pads' SDL events (and any other that is not the window's), parked for `Gamepads::poll` at the frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sdl_event(&mut self, _el: &ActiveEventLoop, event: &nfs_window::sdl3_sys::events::SDL_Event) {
+        self.gamepads.feed(event);
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -365,7 +468,8 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let event_loop = &LoopCtl::real(el);
         #[cfg(target_arch = "wasm32")]
         if (crate::web::loading() || self.fe.web_track_loading.is_some())
             && matches!(event, WindowEvent::KeyboardInput {..} | WindowEvent::MouseInput {..} | WindowEvent::Touch(_)) { return; }
@@ -376,9 +480,9 @@ impl ApplicationHandler for App {
         #[cfg(target_arch = "wasm32")]
         if let WindowEvent::Touch(touch) = &event {
             if (self.vehicle.is_none() || self.paused) && crate::web::primary_touch(touch) {
-                self.window_event(event_loop, _id, WindowEvent::CursorMoved { device_id: touch.device_id, position: touch.location });
+                self.window_event(el, _id, WindowEvent::CursorMoved { position: touch.location });
                 if touch.phase != winit::event::TouchPhase::Moved {
-                    self.window_event(event_loop, _id, WindowEvent::MouseInput { device_id: touch.device_id, state: if touch.phase == winit::event::TouchPhase::Started { ElementState::Pressed } else { ElementState::Released }, button: winit::event::MouseButton::Left });
+                    self.window_event(el, _id, WindowEvent::MouseInput { state: if touch.phase == winit::event::TouchPhase::Started { ElementState::Pressed } else { ElementState::Released }, button: MouseButton::Left });
                 }
             }
             return;
@@ -393,12 +497,36 @@ impl ApplicationHandler for App {
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             self.sync_gamma();
+            // TEST GLUE `NFS_FULLSCREEN_TEST` (D67)
+            self.fullscreen_test_step();
+            self.start_watch_step();
         }
         if let WindowEvent::Occluded(o) = event {
-            if o != self.occluded {
+            if o != self.pace.occluded {
                 tracing::info!(occluded = o, "window occlusion changed (race frame cap 30 fps while hidden)");
             }
-            self.occluded = o;
+            self.pace.occluded = o;
+        }
+        if let WindowEvent::Focused(f) = event {
+            self.pace.window_focused = f;
+            if self.fullscreen_start_pending {
+                tracing::info!(focused = f, "window focus (first after the start, D67)");
+            }
+            if f {
+                self.start_when_focused();
+            }
+        }
+        self.sync_system_pointer();
+        // PORT-DEVIATION D67: Alt+Enter is the full-screen key everywhere (the movies, the menus, a race), and the window's
+        // full screen however it changed is remembered
+        if let WindowEvent::Fullscreen(on) = event {
+            self.fullscreen_changed(on);
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event: k } = &event
+            && self.fullscreen_key(k)
+        {
+            return;
         }
         if self.intro.is_some() {
             self.intro_event(event_loop, event);
@@ -425,7 +553,12 @@ impl ApplicationHandler for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // PLATFORM GLUE: the window's close button is the host's quit; on the front end it
+                // saves as the original's only quit, `QUIT` → 0x4D56E0(0) → 0x4D52EA, does
+                self.host_quit_save();
+                event_loop.exit();
+            }
             // Focus lost = the original's WM_ACTIVATE deactivation (0x53B050, registered for message 6 at 0x53AD66):
             // LOWORD(wParam) == 0 or HIWORD != 0 -> ShowCursor(1) (0x53B113) and memset(0x5DE028, 0, 0x80)
             // (0x53B119..0x53B125) = the key-down table forgets every key. Focus regained: the original
@@ -445,16 +578,24 @@ impl ApplicationHandler for App {
                 self.photo_release_keys();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // PORT-DEVIATION D63: the race panel's keys come first - photo mode's included, which would take them otherwise
+                if self.panel_key_event(&event) {
+                    return;
+                }
                 // PORT-DEVIATION D46: F11 / K enter photo mode (pause menu, replay), and every key is its own while it is up
                 if self.photo_key_event(&event) {
                     return;
                 }
                 self.input.key_event(&event);
+                // ENHANCEMENT framework: `0` = every enhancement on <-> off, live (`App::enh_key`)
+                if let nfs_window::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                    self.enh_key(code, event.state == nfs_window::event::ElementState::Pressed, event.repeat);
+                }
                 // 0x4D2850: the callback list sees the key, then a screen or the background in
                 // transition, or a busy room, drops it (`fe_input_swallowed`)
                 if self.fe_input_swallowed() {
-                    if event.state == winit::event::ElementState::Pressed {
-                        use winit::keyboard::{Key, NamedKey};
+                    if event.state == nfs_window::event::ElementState::Pressed {
+                        use nfs_window::keyboard::{Key, NamedKey};
                         if matches!(event.logical_key.as_ref(), Key::Named(NamedKey::Escape)) {
                             self.fe_callback_key(0x1B);
                         }
@@ -470,10 +611,10 @@ impl ApplicationHandler for App {
                 // code}`, is committed as `Bindings::assign` describes, and focus goes (0x51C65C).
                 // `CameraView` and `LookBehind` are `I_*` bindings this port does not read, so
                 // their rows only let focus go.
-                if event.state == winit::event::ElementState::Pressed
+                if event.state == nfs_window::event::ElementState::Pressed
                     && let Some((i, acc)) = self.fe.layout_preview.as_ref().and_then(|l| l.focused_binding_row())
                 {
-                    if let winit::keyboard::PhysicalKey::Code(k) = event.physical_key
+                    if let nfs_window::keyboard::PhysicalKey::Code(k) = event.physical_key
                         && let Some(sc) = nfs_input::scancode(k)
                         && self.input.keys_down_count() == 1
                     {
@@ -494,12 +635,12 @@ impl ApplicationHandler for App {
                 }
                 // **`HReplaySave`'s field takes the typed characters** (0x42E375 → 0x435630, the
                 // window's `WM_CHAR` queue) — only while it is the dialog up
-                if event.state == winit::event::ElementState::Pressed
+                if event.state == nfs_window::event::ElementState::Pressed
                     && self.replay_save.up
                     && !self.replay_save.overwrite
                     && !self.paused
                 {
-                    use winit::keyboard::{Key, NamedKey};
+                    use nfs_window::keyboard::{Key, NamedKey};
                     let took = match event.logical_key.as_ref() {
                         Key::Named(NamedKey::Backspace) => self.replay_save.type_char('\u{8}'),
                         Key::Named(NamedKey::Space) => self.replay_save.type_char(' '),
@@ -511,12 +652,12 @@ impl ApplicationHandler for App {
                     }
                 }
                 // **An input dialog's field takes the keyboard first** (its key handler 0x514C60)
-                if event.state == winit::event::ElementState::Pressed
+                if event.state == nfs_window::event::ElementState::Pressed
                     && let Some((d, _)) = self.fe.dialog.as_mut()
                     && d.up
                     && d.field.is_some()
                 {
-                    use winit::keyboard::{Key, NamedKey};
+                    use nfs_window::keyboard::{Key, NamedKey};
                     let sound = match event.logical_key.as_ref() {
                         Key::Named(NamedKey::Enter) => d.enter(),
                         Key::Named(NamedKey::Backspace) => d.backspace(),
@@ -534,10 +675,10 @@ impl ApplicationHandler for App {
                 // the screen's own arrows and Enter from seeing it. Return commits, backspace
                 // erases, and everything printable but `'%'` goes in — the filter itself lives in
                 // `LayoutScreen::type_char`, beside the addresses it came from.
-                if event.state == winit::event::ElementState::Pressed
+                if event.state == nfs_window::event::ElementState::Pressed
                     && let Some(i) = self.fe.layout_preview.as_ref().and_then(|l| l.focused_input())
                 {
-                    use winit::keyboard::{Key, NamedKey};
+                    use nfs_window::keyboard::{Key, NamedKey};
                     let mut took = false;
                     match event.logical_key.as_ref() {
                         // the chat box's 0x4C3310, the list box's 0x4C2120 and an ordinary box's
@@ -570,13 +711,18 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
+                // PLATFORM GLUE: text that came with no key press (an input method's commit, `nfs-window`'s text event) is
+                // only the text fields' above; a key press carries its own text
+                if event.physical_key == nfs_window::keyboard::PhysicalKey::Unidentified {
+                    return;
+                }
                 // **The front end's ESC and `b`.** The key code is the character (§4.166): the
                 // callback list's slot 4 sees it first — `careerfirst`'s 0x506170 and the
                 // end-of-era show's 0x500770 take 0x1B (the movie circle's tick 0x4CD410 then sees
                 // ESC down and opens `tournament`; the show's tick goes back) — and what nothing
                 // took reaches the manager's 0x4D2970 (`fe_manager_key`).
-                if self.fe.layout_preview.is_some() && self.fe.dialog.is_none() && event.state == winit::event::ElementState::Pressed {
-                    use winit::keyboard::{Key, NamedKey};
+                if self.fe.layout_preview.is_some() && self.fe.dialog.is_none() && event.state == nfs_window::event::ElementState::Pressed {
+                    use nfs_window::keyboard::{Key, NamedKey};
                     let code = match event.logical_key.as_ref() {
                         Key::Named(NamedKey::Escape) => Some(0x1Bu8),
                         Key::Character("b") => Some(0x62),
@@ -589,8 +735,8 @@ impl ApplicationHandler for App {
                     }
                 }
                 // PORT-DEVIATION D10 (PORT-DEVIATIONS.md) [the FE key slot 0x4D2970 knows ESC, `b`, `=` alone]: arrows / Enter drive the menus
-                if self.fe.menu.is_some() && event.state == winit::event::ElementState::Pressed {
-                    use winit::keyboard::{KeyCode, PhysicalKey};
+                if self.fe.menu.is_some() && event.state == nfs_window::event::ElementState::Pressed {
+                    use nfs_window::keyboard::{KeyCode, PhysicalKey};
                     let key = match event.physical_key {
                         PhysicalKey::Code(KeyCode::ArrowUp) => Some(MenuKey::Up),
                         PhysicalKey::Code(KeyCode::ArrowDown) => Some(MenuKey::Down),
@@ -620,8 +766,8 @@ impl ApplicationHandler for App {
                 // 0x1A, the "Are you sure you want to exit?" question (0x46FB); its yes sets
                 // `[0x657E34] = 1` (aborted, 0x426182) and issues command 4, the exit
                 // PORT-DEVIATION D10 (PORT-DEVIATIONS.md) [HButtonVisual picks by the cursor only, 0x41B3BA…0x41B3CE]: the arrows and Enter pick and answer the pause menu's buttons
-                if self.paused && event.state == winit::event::ElementState::Pressed {
-                    use winit::keyboard::{KeyCode, PhysicalKey};
+                if self.paused && event.state == nfs_window::event::ElementState::Pressed {
+                    use nfs_window::keyboard::{KeyCode, PhysicalKey};
                     let key = match event.physical_key {
                         PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::ArrowLeft) => Some(MenuKey::Up),
                         PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight) => Some(MenuKey::Down),
@@ -639,11 +785,11 @@ impl ApplicationHandler for App {
                 // (`[0x657834] == 0`, 0x4293BB); otherwise it falls through to the billboard's Space.
                 // The click is `hud_click`; Enter does the same here, a key of this port's
                 // (PORT-DEVIATION D10 (PORT-DEVIATIONS.md) [0x429390, 0x4293BB], as the pause menu's keys are)
-                if event.state == winit::event::ElementState::Pressed
+                if event.state == nfs_window::event::ElementState::Pressed
                     && event.physical_key
-                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Enter)
+                        == nfs_window::keyboard::PhysicalKey::Code(nfs_window::keyboard::KeyCode::Enter)
                     && self.results.is_some()
-                    && self.result_pages().get(self.pages.page as usize) == Some(&ResultPage::MissionSummary)
+                    && self.result_pages().get(self.hud_state.pages.page as usize) == Some(&ResultPage::MissionSummary)
                     && self.mission_result.is_some_and(|(passed, _)| !passed)
                 {
                     self.restart_race(event_loop);
@@ -651,8 +797,8 @@ impl ApplicationHandler for App {
                     return;
                 }
                 // Space answers the HUD's dialogs (the billboard's slot 0x42A3D0): `race_accept`
-                if event.state == winit::event::ElementState::Pressed
-                    && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Space)
+                if event.state == nfs_window::event::ElementState::Pressed
+                    && event.physical_key == nfs_window::keyboard::PhysicalKey::Code(nfs_window::keyboard::KeyCode::Space)
                     && self.race_accept(event_loop)
                 {
                     self.input.end_tick();
@@ -660,9 +806,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
-                // the browser's canvas may be drawn below its CSS size (`web::render_scale`)
                 #[cfg(target_arch = "wasm32")]
                 let size = crate::web::surface_size(size);
+                tracing::info!(pixels = format!("{}x{}", size.width, size.height).as_str(), "window resized");
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(size.width, size.height);
                 }
@@ -675,14 +821,10 @@ impl ApplicationHandler for App {
                 // in a race the pointer is in the HUD's own pixels: the window's logical point minus the
                 // design screen's origin ([`Hud::origin`]); the front end keeps its letterboxed design space
                 let race_hud = self.hud.is_some() && self.race.is_some();
-                let mut scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
-                // the race HUD is drawn in the canvas's own pixels, which the browser's render
-                // scale shrinks with the surface (`web::render_scale`); the front end's design
-                // space is a fraction of the window and needs no correction
+                let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 #[cfg(target_arch = "wasm32")]
-                if race_hud {
-                    scale /= crate::web::render_scale();
-                }
+                let scale = if race_hud { scale / crate::web::render_scale() } else { scale };
+                self.fe.pointer_px = Some(((position.x / scale) as f32, (position.y / scale) as f32));
                 self.fe.cursor = if race_hud {
                     let (ox, oy) = Hud::origin();
                     Some(((position.x / scale) as f32 - ox, (position.y / scale) as f32 - oy))
@@ -690,115 +832,16 @@ impl ApplicationHandler for App {
                     let size = w.inner_size();
                     let (sw, sh) = (size.width.max(1) as f32, size.height.max(1) as f32);
                     let (u, v) = (position.x as f32 / sw, position.y as f32 / sh);
-                    let design_aspect = 640.0 / 480.0;
-                    let aspect = sw / sh;
-                    let (fw, x0) = if aspect > design_aspect { (design_aspect / aspect, (1.0 - design_aspect / aspect) * 0.5) } else { (1.0, 0.0) };
-                    ((u - x0) / fw * 640.0, v * 480.0)
+                    nfs_game::layout::design_unplace(sw / sh, u, v)
                 }) };
-                // **`FEControl::onMouseEnter` 0x4C7B90 plays sound 6** through slot 23 (0x4C7A30):
-                // on entering a widget whose state is now `"hover"` (the string compare at
-                // 0x4C7BD9), that was not hovered already (0x4C7BA5) and is not disabled (bit 0x10,
-                // 0x4C7C18). Not carried: 0x4C7C1C's accessor-driven disable (0x4E08E0), which
-                // this port does not model (§4.110).
-                // the move event is 0x4D2850's to drop as well: while it does, only the cursor
-                // sprite follows the device (0x4D32DB); the widgets keep the pointer they had
-                if self.fe_input_swallowed() {
-                    let at = self.fe.cursor;
-                    if let Some(l) = self.fe.layout_preview.as_mut() {
-                        l.set_pointer(at);
-                    }
-                    if let Some(b) = self.fe.layout_bottom.as_mut() {
-                        b.set_pointer(at);
-                    }
-                    return;
-                }
-                if let (Some(l), Some((cx, cy))) = (self.fe.layout_preview.as_mut(), self.fe.cursor) {
-                    l.set_cursor(Some((cx, cy)));
-                }
-                // a dialog's buttons take the pointer too (slot 8, 0x515060)
-                if let (Some((d, _)), Some((cx, cy)), Some(l)) = (self.fe.dialog.as_mut(), self.fe.cursor, self.fe.layout_preview.as_ref().or(self.fe.layout_bottom.as_ref())) {
-                    let th = l.dialog_text_height(&d.text);
-                    let sounds = d.pointer(cx, cy, th);
-                    for s in sounds {
-                        self.fe_sound(s as usize);
-                    }
-                }
-                let now = self.fe.layout_preview.as_ref().and_then(|l| l.hovered());
-                if now != self.fe.last_hover {
-                    self.fe.last_hover = now;
-                    if let (Some(i), Some(l)) = (now, self.fe.layout_preview.as_ref()) {
-                        let controls = l.controls();
-                        // same gate as `fe_sprites`'s `sel`: the keyboard cursor is not the
-                        // original's `selected` flag until Up/Down has actually moved it
-                        let sel = controls
-                            .get(self.fe.layout_sel.min(controls.len().saturating_sub(1)))
-                            .map(|c| c.index)
-                            .filter(|_| self.fe.layout_nav_used);
-                        if l.state_name(i, sel).as_deref() == Some("hover") && !l.widget_disabled(i) {
-                            self.fe_sound(6);
-                        }
-                    }
-                }
-                // Dragging the scrollbar's knob. `FeScrollBar`'s slot 8, 0x4D0F20: with the knob
-                // grabbed (`[this+0x10C] == 3`) and the pointer still on the bar, it sets the
-                // model's position to
-                // `grabPosition + (y - grabY) · (positions - 1) / (trackHeight - knobHeight)`
-                // — the exact inverse of the placement at 0x4D0BBE — and re-places the knob.
-                if let (Some((index, gy, at)), Some((_, cy))) = (self.fe.list_drag, self.fe.cursor) {
-                    let span = self.fe.layout_preview.as_ref().and_then(|l| l.list_scrollbar(index)).map(|b| (b.span, b.positions));
-                    if let Some((span, positions)) = span
-                        && span > 0.0
-                        && positions > 1
-                        && let Some(l) = self.fe.layout_preview.as_mut()
-                    {
-                        let moved = ((cy - gy) * (positions - 1) as f32 / span).round() as i32;
-                        l.set_list_scroll(index, at as i32 + moved);
-                    }
-                }
-                // The open combo's **own** scrollbar knob drag — same arithmetic, `combo_scroll_track`'s
-                // numbers instead of `list_scrollbar`'s (§4.90's bar, not `NFS5.VerticalSlider`'s).
-                // User report 2026-09-30 (b). Shared with the `NFS_FE_CLICKS=drag:…` diagnostic.
-                self.fe_apply_combo_drag();
-                // `NFS5.ColorBox`'s slot 8, 0x4C4830: while the editor is up the widget holds the
-                // capture, so every move reaches it, and it drags the hue, the saturation or the
-                // luminance whenever a button is held (§4.66)
-                if let (Some(l), Some((cx, cy))) = (self.fe.layout_preview.as_mut(), self.fe.cursor) {
-                    l.picker_move(cx, cy);
-                    l.deadzone_drag(cx, cy);
-                }
-                if self.fe.layout_preview.as_ref().is_some_and(|l| l.open_picker().is_some()) {
-                    self.store_picker_wells();
-                    // slot 8 (0x4C4830) reaches the same tail as the press, only while a button
-                    // is held (0x5299C0), and tells the accessor again (0x4C493B)
-                    if self.fe.mouse_down {
-                        self.picker_tell_accessor();
-                    }
-                }
-                // the open drop-down's scrollbar tracks the pointer so its arrows can show their
-                // hovered frame — `[this+0xEC]`, which 0x4DB2F0 writes on every move (§4.101)
-                if let Some((cx, cy)) = self.fe.cursor {
-                    let at = self.fe.layout_preview.as_ref().and_then(|l| l.combo_scroll_at(cx, cy));
-                    let held = self.fe.mouse_down;
-                    if let Some(l) = self.fe.layout_preview.as_mut() {
-                        l.set_combo_scroll(at.map(|(i, r)| (i, r, held)));
-                    }
-                }
-                if let Some((cx, cy)) = self.fe.cursor
-                    && let Some(l) = self.fe.layout_preview.as_mut()
-                {
-                    l.picture_drag_to(cx, cy);
-                }
-                if self.fe.bar_grab.is_some()
-                    && let Some((cx, cy)) = self.fe.cursor
-                    && let Some((_, name, f)) = self.fe.layout_preview.as_ref().and_then(|l| l.bar_at(cx, cy))
-                {
-                    self.set_accessor_fraction(&name, f);
-                    // the bar's draw reads its accessor every frame (0x4CA724); the port's fill is set
-                    // at bind time, so set it again
-                    self.bind_indicator_bars();
-                }
+                // the widgets' side of a pointer move: `fe_pointer_moved` (the pad's virtual pointer runs it too, D54)
+                self.fe.pad_target = None;
+                self.fe_pointer_moved();
             }
-            WindowEvent::CursorLeft { .. } => self.fe.cursor = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.fe.cursor = None;
+                self.fe.pointer_px = None;
+            }
             // `RE/notes/controls.md` §4.40: the pump stamps a `MouseButtonEvent` type **4** on the
             // press and **8** on the release (0x529806). The base's slot 5, 0x5258B0, fires the
             // widget's `"CLICKED"` message — the one reference to that string in the whole image —
@@ -827,23 +870,62 @@ impl ApplicationHandler for App {
                 // timers, so the `b` of 0x4D2970 comes from the keyboard only and no pad button
                 // goes back on a layout screen. (The pad's other keys are the port's own on both.)
                 let text_menu = self.fe.layout_preview.is_none();
+                // PORT-DEVIATION D54 (the layout screens' pad scheme, `pad/menu.rs`): B backs, Y is the bottom
+                // bar's options, Start its race, View the exit question, LB / RB the tabs. The text menu keeps
+                // D10's d-pad, A and B; X is nobody's here
                 let mut keys: Vec<MenuKey> = self
                     .input
                     .pad_menu
                     .iter()
                     .filter_map(|k| {
+                        use nfs_input::MenuNav as N;
                         Some(match k {
-                            nfs_input::MenuNav::Up => MenuKey::Up,
-                            nfs_input::MenuNav::Down => MenuKey::Down,
-                            nfs_input::MenuNav::Left => MenuKey::Left,
-                            nfs_input::MenuNav::Right => MenuKey::Right,
-                            nfs_input::MenuNav::Select => MenuKey::Enter,
-                            nfs_input::MenuNav::Back if text_menu => MenuKey::Back,
-                            // Y and X are the race's dialog keys (PAD-END2), not the menus'
-                            nfs_input::MenuNav::Back | nfs_input::MenuNav::Alt | nfs_input::MenuNav::Aux => return None,
+                            N::Up => MenuKey::Up,
+                            N::Down => MenuKey::Down,
+                            N::Left => MenuKey::Left,
+                            N::Right => MenuKey::Right,
+                            N::Select => MenuKey::Enter,
+                            N::Back => MenuKey::Back,
+                            N::Alt if !text_menu => MenuKey::Options,
+                            N::Start if !text_menu => MenuKey::Play,
+                            N::View if !text_menu => MenuKey::Quit,
+                            N::Prev if !text_menu => MenuKey::TabPrev,
+                            N::Next if !text_menu => MenuKey::TabNext,
+                            // ISS8-LISTPAGE (D54): the triggers page a list / an open drop-down, the right stick scrolls it
+                            N::PageUp if !text_menu => MenuKey::PageUp,
+                            N::PageDown if !text_menu => MenuKey::PageDown,
+                            N::ScrollUp if !text_menu => MenuKey::ScrollUp,
+                            N::ScrollDown if !text_menu => MenuKey::ScrollDown,
+                            N::Alt | N::Aux | N::Start | N::View | N::Prev | N::Next | N::PageUp | N::PageDown | N::ScrollUp | N::ScrollDown => return None,
                         })
                     })
                     .collect();
+                // PAD-SLIDERS / ISS8-REPEAT (D54): a held direction, shoulder, trigger or right stick repeats (`pad_repeat_ok` says
+                // where); the keyboard's arrows have their own repeat, the system's (they reach `menu_key` on every key event)
+                let repeats: Vec<MenuKey> = if text_menu {
+                    Vec::new()
+                } else {
+                    self.input
+                        .pad_menu_repeat
+                        .iter()
+                        .filter_map(|k| {
+                            use nfs_input::MenuNav as N;
+                            match k {
+                                N::Up => Some(MenuKey::Up),
+                                N::Down => Some(MenuKey::Down),
+                                N::Left => Some(MenuKey::Left),
+                                N::Right => Some(MenuKey::Right),
+                                N::Prev => Some(MenuKey::TabPrev),
+                                N::Next => Some(MenuKey::TabNext),
+                                N::PageUp => Some(MenuKey::PageUp),
+                                N::PageDown => Some(MenuKey::PageDown),
+                                N::ScrollUp => Some(MenuKey::ScrollUp),
+                                N::ScrollDown => Some(MenuKey::ScrollDown),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                };
                 self.input.end_tick();
                 // the pad's keys are the port's own; they go the way 0x4D2850 sends keys — and
                 // not while a binding row listens (0x51C4E0): the button is the row's capture
@@ -853,7 +935,7 @@ impl ApplicationHandler for App {
                 // PAD-HANG2: a frame that ends early asks for the next one itself. The frames run as a
                 // chain (each `draw_frame` asks for the next redraw), and this redraw has used up the
                 // last one: a race started by the pad's A here (`menu_key` → `start_from_layout`) never
-                // drew a frame — the window stood on the loading screen with winit idling (`Poll`) —
+                // drew a frame — the window stood on the loading screen with the loop idling —
                 // where the keyboard's Enter, handled on its own event, leaves the pending redraw alone
                 let next_frame = |app: &Self| {
                     if let Some(w) = &app.window {
@@ -865,6 +947,13 @@ impl ApplicationHandler for App {
                     if self.fe.menu.is_none() {
                         next_frame(self);
                         return;
+                    }
+                }
+                if !self.fe_input_swallowed() && self.fe.binding_base.is_none() {
+                    for k in repeats {
+                        if self.pad_repeat_ok(k) {
+                            self.pad_repeat_key(k, event_loop);
+                        }
                     }
                 }
                 // the dialog's tick (0x512980 and the kind's own), its answer, and the covering
@@ -883,8 +972,8 @@ impl ApplicationHandler for App {
                 // animating between key presses
                 self.pace_frame();
                 let now = Instant::now();
-                self.frame_dt = (now - self.last_frame).as_secs_f32();
-                self.last_frame = now;
+                self.frame_dt = (now - self.pace.last_frame).as_secs_f32();
+                self.pace.last_frame = now;
                 self.draw_frame();
                 if std::mem::take(&mut self.net.start_due) {
                     #[cfg(target_arch = "wasm32")]
@@ -942,6 +1031,10 @@ impl ApplicationHandler for App {
                                 // B: the question's "no" / the menu's "continue" (PAD-END2, D10)
                                 nfs_input::MenuNav::Back => MenuKey::Back,
                                 nfs_input::MenuNav::Alt | nfs_input::MenuNav::Aux => continue,
+                                // the front end's own keys (D54); the pause menu has no use for them
+                                nfs_input::MenuNav::Start | nfs_input::MenuNav::View | nfs_input::MenuNav::Prev | nfs_input::MenuNav::Next => continue,
+                                // the lists' paging (ISS8-LISTPAGE, D54): no list on the pause menu
+                                nfs_input::MenuNav::PageUp | nfs_input::MenuNav::PageDown | nfs_input::MenuNav::ScrollUp | nfs_input::MenuNav::ScrollDown => continue,
                             };
                             self.pause_menu_key(key, event_loop);
                             if !self.paused || self.vehicle.is_none() {
@@ -970,13 +1063,13 @@ impl ApplicationHandler for App {
                 }
                 self.pace_frame();
                 let now = Instant::now();
-                self.frame_dt = (now - self.last_frame).as_secs_f32();
+                self.frame_dt = (now - self.pace.last_frame).as_secs_f32();
                 // the replay pause freezes the frame as the pause menu does: `[0x606A98]` makes
                 // `RaceFrame` render only (0x415C69) and pauses the audio (0x4AB150 / 0x4AB200,
                 // 0x41581A…0x415849)
                 // diagnostic `NFS_HUD_KEYS=tick:pause`: the pause menu's continue after 64 pause ticks
                 // (or, `tick:pauserestart`, its restart instead — `replay.md` §18.12)
-                if self.scripted_hud.pause && self.pause_ticks >= 64.0 {
+                if self.hud_state.scripted_hud.pause && self.pause_ticks >= 64.0 {
                     self.end_scripted_pause(event_loop);
                 }
                 let halted = self.paused || self.replay.frozen;
@@ -1005,13 +1098,13 @@ impl ApplicationHandler for App {
                 // SFX loops.)*
                 self.sync_audio_pause();
                 self.billboard_key_frame();
-                self.accumulator += now - self.last_frame;
-                self.last_frame = now;
-                if self.accumulator > Duration::from_millis(250) {
-                    self.accumulator = Duration::from_millis(250);
+                self.pace.accumulator += now - self.pace.last_frame;
+                self.pace.last_frame = now;
+                if self.pace.accumulator > Duration::from_millis(250) {
+                    self.pace.accumulator = Duration::from_millis(250);
                 }
                 if halted {
-                    self.accumulator = Duration::ZERO;
+                    self.pace.accumulator = Duration::ZERO;
                     self.ff_stop_all();
                 }
                 // **An input-exchange race's frame driver** (0x415455…0x415495, 0x415BD4): the ticks that
@@ -1024,18 +1117,18 @@ impl ApplicationHandler for App {
                     let _ = self.net_exchange_gate();
                 }
                 let mut ran = 0;
-                while if exchange { !halted && ran < 16 && self.net_exchange_gate() } else { self.accumulator >= GAME_TICK } {
+                while if exchange { !halted && ran < 16 && self.net_exchange_gate() } else { self.pace.accumulator >= GAME_TICK } {
                     ran += 1;
                     // a scripted pause (`NFS_HUD_KEYS`) taken inside a tick ends the frame's ticks,
                     // as the pause key between two frames does
-                    if self.scripted_hud.pause {
-                        self.accumulator = Duration::ZERO;
+                    if self.hud_state.scripted_hud.pause {
+                        self.pace.accumulator = Duration::ZERO;
                         break;
                     }
                     if exchange {
                         self.exchange_tick_at = Instant::now();
                     } else {
-                        self.accumulator -= GAME_TICK;
+                        self.pace.accumulator -= GAME_TICK;
                     }
                     // replay.md §5.1: playback speed is tick *decimation* inside the catch-up
                     // loop — never a `dt` scale. Every iteration still renders.
@@ -1047,6 +1140,11 @@ impl ApplicationHandler for App {
                     };
                     self.replay.loop_count += 1;
                     for _ in 0..n {
+                        // **TEST GLUE** (not in the original): `--follow` without `--autotest` drives a windowed race itself (the scripted
+                        // pursuit steers, the throttle is held), so a live frame-time measurement has a moving car
+                        if self.follow_road && self.glue.autotest.is_none() {
+                            self.input.press(Action::Throttle);
+                        }
                         self.simulate();
                         // race over ends `RaceFrame` (0x415D17) and the session loop restarts
                         // the race as its replay
@@ -1057,7 +1155,7 @@ impl ApplicationHandler for App {
                 }
                 if exchange {
                     // the render's interpolation runs on the time since the last tick
-                    self.accumulator = now.saturating_duration_since(self.exchange_tick_at).min(GAME_TICK);
+                    self.pace.accumulator = now.saturating_duration_since(self.exchange_tick_at).min(GAME_TICK);
                 }
                 if self.race_frame_epilogue(event_loop) {
                     return;

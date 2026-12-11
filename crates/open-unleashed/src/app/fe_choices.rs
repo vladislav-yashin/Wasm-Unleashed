@@ -82,14 +82,18 @@ impl App {
                 }
                 return;
             }
-            // list B: the merged accessor's own index moves into the catalogue half too — B is
-            // still flat here (`combo_rows`'s own `zMergedList.Car` arm doc), so `row`/`cur` need
-            // no `selectable_index` conversion in this branch specifically
-            if let Some(m) = self.fe.menu.as_mut() {
+            // list B: `B.slot11(row − A.count)` (0x4F49F0) — the catalogue index is `row − a`:
+            // every row is one car, its headings drawn inside it (`ListRow::Car`). The step is taken from the catalogue's own index `car_idx`, which
+            // `set_accessor` moves, not from the merged row `cur`: with a garage row current, `cur`
+            // is that row and the difference landed `car_idx` on another car (a click on the
+            // catalogue's 911 S gave the 914/4)
+            let Some(at) = self.fe.menu.as_mut().map(|m| {
                 m.car_garage = false;
-            }
-            let cur = cur.unwrap_or(0);
-            self.set_accessor(name, row as i32 - cur as i32);
+                m.car_idx
+            }) else {
+                return;
+            };
+            self.set_accessor(name, (row - a) as i32 - at as i32);
             return;
         }
         let cur = cur.unwrap_or(0);
@@ -233,37 +237,32 @@ impl App {
             // `record+2` at 0x4F300F, which is the same `display_name`. So the drop-down is the
             // player's garage first, then the whole catalogue. `RE/notes/controls.md` §4.133.
             //
-            // **And its garage half is grouped — correction, its catalogue half likely is too.**
-            // Slot 26 (0x4F4D40) routes the row height to `A->slot26(i)` below `A.count` and
-            // `B->slot26(i − A.count)` above it, and slot 25 (0x4F4D20) is `A->slot25() +
-            // B->slot25()` — the two lists' heights added. List A is `OwnedCars.Car`, whose rows
-            // are 42 / 28 / 14 with era and class headings (§4.144). This paragraph used to say
-            // list B ("stays flat over the catalogue") too, on the strength of nothing more than
-            // B not having its own §4.144 entry yet — **not true**: B is `GenericCar.Car`, a bare
-            // `FEGenericCarAccessor` (§4.137), and cluster 9's own pass (`catalog_rows`'s doc,
-            // 0x4F39E0) found that class's *own* slot 26 is 40/27/14 with the identical
-            // era-then-class heading, not the base's flat 14 — so `B->slot26` is almost certainly
-            // grouped too, the same as the standalone `GenericCar.Car`/`DealerCar.Car`/
-            // `GenericCar2.Car` arms below now are (`catalog_rows`). **Not implemented here**:
-            // grouping this merged list's own B half needs its own row/index bookkeeping (the `a`
-            // boundary below assumes a flat `m.cars.len()`-sized B, and `combo_select`'s
-            // `zMergedList.Car` catalogue-half branch assumes the same) that this pass did not
-            // take on — left an honest, flat B half rather than a half-guessed grouping. §4.148.
+            // **Both halves are grouped, and the list has two bands of its own.** Slot 26
+            // (0x4F4D40) routes the row height to `A->slot26(i)` below `A.count` and
+            // `B->slot26(i − A.count)` above it — the garage's 42 / 28 / 14 (§4.144) and the
+            // catalogue's 40 / 27 / 14 (0x4F39E0), each with its era and class headings — and
+            // adds **13** to row 0 and to row `A.count`; slot 15 (0x4F4AD0) draws a band there,
+            // `FEStrings` 570 `OWNED` over the first garage row (0x4F4B50) and 571 `FACTORY STOCK`
+            // over the first catalogue row (0x4F4C5F), before handing the row to A's painter with
+            // a 0 (0x4F4BCD, slot 43) or B's with a 1 (0x4F4CDB, slot 45). `layouts.md` "The car
+            // drop-downs".
             "zMergedList.Car" => {
-                let short = modifier == "SHORT";
+                let band = |id: u32| self.fe.strings.get(id).unwrap_or_default().to_string();
                 let mut rows: Vec<ListRow> = Vec::new();
-                self.garage_rows(&mut rows, short, usize::MAX);
-                let a = rows.len();
-                rows.extend(m.cars.iter().map(|c| ListRow::Text(self.car_label(c, short))));
                 // **the current row, either half.** `slot10()`'s own field is `car_garage`
                 // (0x4F4DF0, above): below `A.count` it is the garage's own row — `garage_rows`
                 // over the same `select` finds it — otherwise `A.count + car_idx` into the
                 // catalogue (list B).
-                let cur = if m.car_garage {
-                    self.garage_rows(&mut Vec::new(), short, self.career.as_ref().map_or(usize::MAX, |c| c.car_sel))
-                } else {
-                    Some(a + m.car_idx)
-                };
+                let garage_at = self.garage_rows(&mut rows, self.career.as_ref().map_or(usize::MAX, |c| c.car_sel), false);
+                let a = rows.len();
+                let (b, b_at) = self.catalog_rows(m.cars.iter(), Some(m.car_idx), true);
+                rows.extend(b);
+                for (k, id) in [(0, 570), (a, 571)] {
+                    if let Some(ListRow::Car(c)) = rows.get_mut(k) {
+                        c.banner = Some(band(id));
+                    }
+                }
+                let cur = if m.car_garage { garage_at } else { b_at.map(|r| a + r) };
                 Some((rows, cur))
             }
             // the car tables — `(SHORT)` is the family name, the plain form the display name,
@@ -306,7 +305,7 @@ impl App {
             "OwnedCars.Car" => {
                 let c = self.career.as_ref()?;
                 let mut rows: Vec<ListRow> = Vec::new();
-                let at = self.garage_rows(&mut rows, modifier == "SHORT", c.car_sel.min(c.career.garage.len().saturating_sub(1)));
+                let at = self.garage_rows(&mut rows, c.car_sel.min(c.career.garage.len().saturating_sub(1)), true);
                 Some((rows, at))
             }
             // **The catalogue lists are grouped too**, by `FEGenericCarAccessor`'s own slot 26
@@ -315,22 +314,21 @@ impl App {
             // `era_class_year_sort`-ordered, so the same boundary test the height function makes
             // is always a real one.
             "DealerCar.Car" if let Some(v) = self.dealer_cars() => {
-                let short = modifier == "SHORT";
                 let at = self.fe.dealer.car.min(v.len().saturating_sub(1));
-                Some(self.catalog_rows(v.into_iter(), short, Some(at)))
+                Some(self.catalog_rows(v.into_iter(), Some(at), true))
             }
             // one row, the era's prize car (`App::prize_car`)
             "PrizeCars.Car" if let Some(car) = self.prize_car() => {
                 Some((vec![ListRow::Text(self.car_label(car, modifier == "SHORT"))], Some(0)))
             }
-            "GenericCar.Car" => Some(self.catalog_rows(m.cars.iter(), modifier == "SHORT", Some(m.car_idx))),
+            "GenericCar.Car" => Some(self.catalog_rows(m.cars.iter(), Some(m.car_idx), true)),
             "PrizeCars.Car" | "CARSETTINGS.CAR" => {
                 let rows = m.cars.iter().map(|c| ListRow::Text(self.car_label(c, modifier == "SHORT"))).collect();
                 Some((rows, Some(m.car_idx)))
             }
             // `GenericCar2.Car`'s own list `cars2` — `[0x6919F4]`, separate from `cars` above
             // (`FeCatalogues::cars2`'s field doc) — same class, same grouping as `GenericCar.Car`.
-            "GenericCar2.Car" => Some(self.catalog_rows(m.cars2.iter(), modifier == "SHORT", Some(m.car2_idx))),
+            "GenericCar2.Car" => Some(self.catalog_rows(m.cars2.iter(), Some(m.car2_idx), true)),
             // `LoopedTrack.Track` is its own accessor over the circuits `[0x691D08]`, and
             // `Knockout.Track` forwards to the selected row's `Track<n>.Track` (0x4B8580)
             "LoopedTrack.Track" => {
@@ -483,7 +481,7 @@ impl App {
     /// dropdown could never offer a real choice.
     ///
     /// **PORT-DEVIATION D11 (PORT-DEVIATIONS.md)** [0x4BC710, 0x44E720, 0x44E780]: this lists the distinct sizes of the **current monitor's** own video
-    /// modes (`winit::monitor::MonitorHandle::video_modes`, the modes the OS itself reports as
+    /// modes (SDL's full-screen display modes, `MonitorHandle::video_modes`: the modes the OS itself reports as
     /// running the display at) — the modes this port can actually ask the window to become, not
     /// the original's Direct3D device-mode list, which depended on the graphics driver and has no
     /// equivalent here. The bit depth is the monitor mode's own (`VideoMode::bit_depth`); this
@@ -496,6 +494,13 @@ impl App {
     /// DirectDraw-era default this port has no equivalent reason to pick).
     pub(crate) fn resolution_list(&self) -> Vec<(u32, u32, u32)> {
         let Some(window) = self.window.as_ref() else { return vec![(640, 480, 32)] };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let size = window.inner_size();
+            vec![(size.width, size.height, 32)]
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let modes: std::collections::BTreeSet<(u32, u32, u32)> = window
             .current_monitor()
             .into_iter()
@@ -511,6 +516,7 @@ impl App {
         } else {
             modes.into_iter().collect()
         }
+        }
     }
 
     /// `Graphics.Resolutions`' pick: it is remembered here and **not** applied to the window. The
@@ -520,56 +526,96 @@ impl App {
     /// and the device mode is switched to them only when a race is set up (`SetMode` 0x467FC0 at
     /// 0x41562E / 0x4B6CB9) — [`App::enter_race_mode`]; the front end's own mode comes back at the
     /// next 0x4D3440 ([`App::leave_race_mode`]).
+    pub(crate) fn apply_saved_resolution(&mut self) {
+        if self.window.is_none() { return; }
+        let Some(row) = self.fe.resolution_pending.take() else { return };
+        let modes = self.resolution_list();
+        self.fe.resolution_sel = (row as usize).min(modes.len().saturating_sub(1));
+        if row != 0 { self.apply_resolution(); }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn apply_resolution(&mut self) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn apply_resolution(&mut self) {
         let Some((w, h, _)) = self.resolution_list().get(self.fe.resolution_sel).copied() else { return };
-        let saved = self.fe.resolution_race.and_then(|(_, s)| s);
-        self.fe.resolution_race = Some(((w, h), saved));
+        self.fe.resolution_race = Some((w, h));
     }
 
-    /// Take the row a loaded profile's `Graphics.Resolutions` accessor carried
-    /// ([`FrontEnd::resolution_pending`]) once the mode list can be enumerated. **Row 0 is the
-    /// file's "never picked"** — it is what a list accessor's own `[this+0x18]` starts on
-    /// (0x4BC1F0) and `SetMode` keeps the current mode when the width is 0 (0x467FF5) — so only a
-    /// higher row takes the window, and only at a race's set-up ([`App::enter_race_mode`]).
-    /// [`App::apply_saved_profile`] can run before the window exists on a `--fe` / `--career` /
-    /// `--mission` launch; [`App::resume_inner`] calls this again once it does.
-    pub(crate) fn apply_saved_resolution(&mut self) {
-        let Some(row) = self.fe.resolution_pending else { return };
-        if self.window.is_none() {
+    /// The player's pick (the combo's step): committed ([`Self::apply_resolution`]) and kept for the next start. The original
+    /// keeps the row in the profile (`Graphics.Resolutions`' `.sav` payload is the `u32` selection, 0x4B8D70 with `this+0x34`
+    /// = 1); **PORT-DEVIATION D11**: the port keeps the row's size in `display.json` (`fullscreen::store_race_mode`), the
+    /// list being the display's own.
+    pub(crate) fn pick_resolution(&mut self) {
+        self.apply_resolution();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mode) = self.resolution_list().get(self.fe.resolution_sel).copied() {
+            super::fullscreen::store_race_mode(mode);
+        }
+    }
+
+    /// The stored pick back at start, as the original's `.sav` load restores the row (0x4B8E00 → 0x4BC480: the dword into
+    /// `this+0x18`, then `SetSelection` 0x4BC240, clamped to `count − 1`, then 0) so that the next launch's stream carries it
+    /// (0x4ED653 → 0x4B7F10 calls every accessor's slot 1, 0x4BC850 writes ids 0x3E / 0x3F / 0x40 → `[0x657A48/4C/50]`, and
+    /// `SetMode` runs at the race's set-up, 0x41562E). The row is re-found by its size (D11, [`super::fullscreen::pick_row`]).
+    /// Once, with the window up (the list is its display's); nothing for a scripted run (`stored_race_mode`) or once a pick
+    /// is made.
+    pub(crate) fn restore_race_mode(&mut self) {
+        if self.fe.resolution_race.is_some() {
             return;
         }
-        self.fe.resolution_pending = None;
-        let sel = (row as usize).min(self.resolution_list().len().saturating_sub(1));
-        self.fe.resolution_sel = sel;
-        if sel > 0 {
-            self.apply_resolution();
-        } else {
-            self.fe.resolution_race = None;
+        let Some(want) = super::fullscreen::stored_race_mode() else { return };
+        let modes = self.resolution_list();
+        if modes.is_empty() {
+            return;
+        }
+        self.fe.resolution_sel = super::fullscreen::pick_row(&modes, want);
+        self.apply_resolution();
+        tracing::info!(
+            stored = format!("{}x{}x{}", want.0, want.1, want.2).as_str(),
+            row = self.fe.resolution_sel,
+            mode = ?modes[self.fe.resolution_sel],
+            "race mode from display.json (D11)"
+        );
+    }
+
+    /// `SetMode(0x657A48, 0x657A4C, 0x657A50, 2)` at a race's set-up (0x41562E, 0x4B6CB9): the race runs at the picked mode
+    /// (a mode never picked keeps the current one — 0x467FF5 falls back to the current mode when the width is 0).
+    /// **PORT-DEVIATION D11**: the port switches no display mode and never resizes the window — in a window and in full
+    /// screen (D67) alike the race's 3D image is drawn at the mode's height (the width follows the window's shape) and scaled
+    /// to the window (`Renderer::set_mode_frame`), the HUD at the window's pixels. (A window that was asked to become the
+    /// mode's size could not always get it: a mode as large as the display is clamped by the system — title bar, task bar —
+    /// and the frame then did not fit the window.)
+    pub(crate) fn enter_race_mode(&mut self, renderer: &mut Renderer) {
+        if let Some(mode) = self.fe.resolution_race {
+            renderer.set_mode_frame(Some(mode));
         }
     }
 
-    /// `SetMode(0x657A48, 0x657A4C, 0x657A50, 2)` at a race's set-up (0x41562E, 0x4B6CB9): the
-    /// window takes the picked size (a mode never picked keeps the current one — 0x467FF5 falls
-    /// back to the current mode when the width is 0).
-    pub(crate) fn enter_race_mode(&mut self) {
-        let Some(((w, h), saved)) = self.fe.resolution_race.as_mut() else { return };
-        let Some(window) = self.window.as_ref() else { return };
-        if saved.is_none() {
-            *saved = Some(window.inner_size());
+    /// TEST GLUE `NFS_FULLSCREEN_TEST=WxH`: a race already set up takes a mode given after its set-up.
+    pub(crate) fn apply_race_mode(&mut self) {
+        if let Some(mut r) = self.renderer.take() {
+            self.enter_race_mode(&mut r);
+            self.renderer = Some(r);
         }
-        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(*w, *h));
     }
 
-    /// The front end's own mode back (0x4D3440, 640x480x16 at every front-end entry): the window
-    /// returns to the size it had when the race took the picked mode.
+    /// The front end's own mode back (0x4D3440, 640x480x16 at every front-end entry): the race's scaled 3D frame ends (D11).
     pub(crate) fn leave_race_mode(&mut self) {
-        let Some((_, saved)) = self.fe.resolution_race.as_mut() else { return };
-        if let (Some(size), Some(window)) = (saved.take(), self.window.as_ref()) {
-            let _ = window.request_inner_size(size);
+        if self.fe.resolution_race.is_none() {
+            return;
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_mode_frame(None);
         }
     }
 
     pub(crate) fn choice_index(&self, name: &str) -> Option<(usize, &'static [u32])> {
+        // ENHANCEMENT framework: the «Улучшения» screen's own accessors (`Enh.<token>`)
+        if name.starts_with(nfs_game::enhanced::ACCESSOR_PREFIX) {
+            return self.enh_choice(name);
+        }
         let (_, key, options) = CHOICE_ACCESSORS.iter().find(|(n, _, _)| *n == name)?;
         // `Tournament.EventType`'s count is the era's (0x506AA0) and its table the club lists
         // alone once the Evolution is over (0x4FD1A0) — `CareerUi::event_type_rows`
@@ -761,7 +807,7 @@ impl App {
     /// directory, else the shipped `FEData/Data/nfs5-1.hud` / `nfs5-2.hud` (the `XXhud?XX.hud` of
     /// 0x41F7A0).
     pub(crate) fn hud_cfg_ensure(&self) {
-        let mut cache = self.hud_cfg.borrow_mut();
+        let mut cache = self.hud_state.hud_cfg.borrow_mut();
         // (compared in place: this runs on every Display-option lookup, ~20 a frame in a race, and
         // used to clone the save dir and the profile name just to find nothing changed)
         let same = |who: &Option<(std::path::PathBuf, String)>| {
@@ -787,7 +833,7 @@ impl App {
     /// shipped file's own records.
     fn hud_cfg_key(&self) -> (usize, u32, u32) {
         let layout = self.choices.get("screenlayout").copied().unwrap_or(0).min(3);
-        let (w, h) = self.fe.resolution_race.map_or((640, 480), |(wh, _)| wh);
+        let (w, h) = self.fe.resolution_race.unwrap_or((640, 480));
         (layout, w, h)
     }
 
@@ -797,7 +843,7 @@ impl App {
     fn hud_cfg_get(&self, slot: usize) -> Option<usize> {
         self.hud_cfg_ensure();
         let (layout, w, h) = self.hud_cfg_key();
-        let cache = self.hud_cfg.borrow();
+        let cache = self.hud_state.hud_cfg.borrow();
         cache.cfg.as_ref()?.accessor_value(layout, w, h, slot).map(|v| v as usize)
     }
 
@@ -832,7 +878,7 @@ impl App {
             opt("Display.Tach"),
             opt("Display.Speedometer"),
         );
-        let cache = self.hud_cfg.borrow();
+        let cache = self.hud_state.hud_cfg.borrow();
         let Some(pos) = cache.cfg.as_ref().and_then(|c| c.find(layout, w, h).map(|i| c.stored_positions(i))) else {
             return (Vec::new(), 1.0, 1.0);
         };
@@ -893,7 +939,7 @@ impl App {
     /// arrives with the widget not yet told `INUSE` arms it, so it is never lost.
     pub(crate) fn hud_cfg_set(&mut self, slot: usize, v: usize) {
         self.hud_cfg_ensure();
-        let mut cache = self.hud_cfg.borrow_mut();
+        let mut cache = self.hud_state.hud_cfg.borrow_mut();
         let Some(cfg) = cache.cfg.as_mut() else { return };
         cfg.armed = true;
         cfg.staged[slot] = Some(v as u32);
@@ -911,7 +957,7 @@ impl App {
     pub(crate) fn hud_cfg_in_use(&mut self) {
         self.hud_cfg_ensure();
         let (layout, w, h) = self.hud_cfg_key();
-        let mut cache = self.hud_cfg.borrow_mut();
+        let mut cache = self.hud_state.hud_cfg.borrow_mut();
         let who = cache.who.clone();
         let Some(cfg) = cache.cfg.as_mut() else { return };
         cfg.in_use();
@@ -934,7 +980,7 @@ impl App {
     fn hud_cfg_store(&mut self, disarm: bool) {
         self.hud_cfg_ensure();
         let (layout, w, h) = self.hud_cfg_key();
-        let mut cache = self.hud_cfg.borrow_mut();
+        let mut cache = self.hud_state.hud_cfg.borrow_mut();
         let who = cache.who.clone();
         let Some(cfg) = cache.cfg.as_mut() else { return };
         if disarm {
@@ -974,7 +1020,7 @@ impl App {
     pub(crate) fn hud_cfg_seed(&mut self, slot: usize, v: usize) {
         self.hud_cfg_ensure();
         let (layout, w, h) = self.hud_cfg_key();
-        let mut cache = self.hud_cfg.borrow_mut();
+        let mut cache = self.hud_state.hud_cfg.borrow_mut();
         if let Some(cfg) = cache.cfg.as_mut() {
             let i = cfg.record(layout, w, h);
             cfg.set_opt(i, slot, v as u32);

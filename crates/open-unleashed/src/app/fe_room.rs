@@ -23,9 +23,12 @@ impl App {
     /// changes the room: the covered screen's room stays lit behind the overlay (the running
     /// original shows the garage's walls, floor and car behind `settings`' oval, COVERAGE 14.93),
     /// where the port used to swap in the top screen's `ID_NONE` (`FEEmpty3DRoom`, "just the car").
+    ///
+    /// The **pending** screen's when one waits on that layer's `+4` (FE-OUTTRANS): the old room
+    /// goes out alongside the screen going out, and the one made when it is down is the next
+    /// screen's (0x4D2816 reads the same pending-else-current screen).
     pub(crate) fn fe_screen_room(&self) -> Option<&'static nfs_game::room::Room> {
-        let l = self.fe_base_layout()?;
-        nfs_game::room::room(l.layout.screen().and_then(|s| s.get("room")).unwrap_or(""))
+        nfs_game::room::room(&self.fe_base_attr("room").unwrap_or_default())
     }
 
     /// The **bottom layer's** screen — the first element of the layer vector `[fe+0xD8]`
@@ -491,7 +494,10 @@ impl App {
                 self.fe.cars[k].4.update_damage(r, &d, false, detail);
             }
         }
-        let dt = (self.frame_dt * 1000.0).round().clamp(0.0, 250.0) as u32;
+        // the lids' easers are slot 9's `GetTickCount` ones (0x439A00…0x439BD0): the frame's real ms with
+        // the fraction carried (`anim_ms`, `draw_frame`); it was the frame time rounded, which drifted at
+        // high frame rates (8.33 ms → 8 at 120 Hz)
+        let dt = self.anim_ms;
         for w in widgets {
             let doors = self.fe.layout_preview.as_ref().map(|l| l.car_doors(w)).unwrap_or((0.0, 0.0));
             let roof = self.fe.layout_preview.as_ref().map(|l| l.car_roof_state(w)).unwrap_or(0);
@@ -516,8 +522,12 @@ impl App {
     /// gives them (`RE/notes/frontend-3d.md` §2, §3).
     pub(crate) fn fe_room_items(&mut self) {
         let Some(room) = self.fe_room_of() else {
+            self.fe.enh_refl = 0.0;
             return;
         };
+        // ENHANCEMENT ENH-FE3D: this frame's room pieces / car place start empty (`fe_enh.rs`)
+        self.fe.enh_room.clear();
+        self.fe.enh_car_pos = None;
         // the front end's eye (set again below with the rig's angle): the lamps' glares (the effect
         // pass 0x43D800, `fe_lamp_items`) face this camera
         self.camera.position = Vec3::ZERO;
@@ -525,8 +535,16 @@ impl App {
         self.camera.up = Vec3::Y;
         self.fe_load_lamp_sprites();
         // the light block's fade (0x4E84DE): 0x4E0D90(1) on the room — the larger of the room's
-        // own progress and the screen on show's (0x4D6300)
-        let screen_p = self.fe.layout_preview.as_ref().map_or(0, |l| l.transition().progress());
+        // own progress and 0x4D6300's, which is the **first (bottom) layer's** screen (`[[[fe+0xD8]]]`, the same
+        // vector head 0x4D2570 reads for the background): a layer opening over the garage (`settings`) leaves the
+        // room lit (measured on the running original)
+        let screen_p = self
+            .fe
+            .layout_under
+            .first()
+            .map(|(_, u)| u)
+            .or(self.fe.layout_preview.as_ref())
+            .map_or(0, |l| l.transition().progress());
         let room_p = self.fe.room_obj.map_or(0, |(_, t)| t.progress());
         let fade = screen_p.max(room_p) as f32 / nfs_game::layout::TRANS_FULL as f32;
         // **The room moves toward the camera when a door is zoomed into**, not with the screen:
@@ -694,10 +712,14 @@ impl App {
             if let (Some((tex, _)), Some(r)) = (shadow, self.renderer.as_mut()) {
                 r.set_projector_texture(Some(tex));
             }
+            let enh_fe = (self.fe_enh_on(nfs_renderer::E9), self.fe_enh_on(nfs_renderer::E8));
             for (_, model) in &self.fe.room {
                 let mut its = model.draw_items_block(nfs_game::world::CarPose::still(room_m), &nfs_game::world::FRONT_END_PASSES, &room_light);
                 model.apply_projector(&mut its, shadow.map(|s| s.1));
-                items.extend(in_submission_order(its));
+                let mut its = in_submission_order(its);
+                // ENHANCEMENT ENH-FE3D: the room's pieces receive the car's shadow and feed the environment faces
+                crate::app::fe_enh::tag_room_piece(&mut its, &mut self.fe.enh_room, enh_fe.0, enh_fe.1);
+                items.extend(its);
                 self.fe_lamp_items(model, room_m, ROOM_LAMPS, &mut items);
             }
         }
@@ -800,6 +822,15 @@ impl App {
         self.camera.fov_y_radians = nfs_game::camera::fov_y_window(h);
         self.camera.near = FE_NEAR;
         self.camera.far = FE_FAR;
+        // ENHANCEMENT ENH-FE3D: the room scene's and the car views' share of the enhanced game (`fe_enh.rs`)
+        let room_car = self.fe.cars.iter().any(|c| c.0 == usize::MAX);
+        let car_at = if dealer_drawn { self.fe.enh_car_pos } else { room_car.then_some(pos) };
+        // the key light turns with the room's own models where they turn with the car (the garage, the factory, the
+        // victory room); the dealership's sections and the track room stand still
+        let room_turn = if dealer_drawn || self.fe.room.is_empty() { Quat::IDENTITY } else { room_m.to_scale_rotation_translation().1 };
+        let fx = self.fe_enh_prepare(car_at, room_turn, self.scene.ambient, self.scene.sun_direction);
+        self.scene.ao = fx.ao;
+        self.scene.shadows.sun = fx.shadow;
         if views.is_empty() {
             return;
         }
@@ -816,6 +847,9 @@ impl App {
                 items,
                 ambient,
                 sun_direction: sun,
+                // ENHANCEMENT ENH-FE3D
+                refl: fx.refl,
+                ao: fx.ao,
                 ..Scene::default()
             };
             let Some(r) = self.renderer.as_mut() else {
@@ -902,6 +936,8 @@ impl App {
         let early_room = [CarPass { lod: 2, mask: 0x30, flag: false }];
         let early_car = [CarPass { lod: 4, mask: 0x30, flag: false }];
         let mut items = Vec::new();
+        let enh_fe = (self.fe_enh_on(nfs_renderer::E9), self.fe_enh_on(nfs_renderer::E8));
+        self.fe.enh_car_pos = Some(Vec3::new(-layout.pos[0], layout.pos[1], layout.pos[2]));
         let car = self.fe.cars.iter().find(|c| c.0 == usize::MAX).map(|c| &c.4);
         let blob = self.fe.blob_shadow;
         // the first pass is the **reflection**: 0x4D15F0 queues with `+0x471 = 1`, which sends the
@@ -914,10 +950,13 @@ impl App {
                 let m = &self.fe.room[*k].1;
                 let at = place(*p, 0.5);
                 let its = m.draw_items_block(nfs_game::world::CarPose::still(if reflect { reflected(at) } else { at }), passes_room, room_light);
-                items.extend(in_submission_order(its).into_iter().map(|mut it| {
+                let mut its = in_submission_order(its);
+                for it in &mut its {
                     it.mirrored = reflect;
-                    it
-                }));
+                }
+                // ENHANCEMENT ENH-FE3D: the sections take the car's shadow; the ordinary pass's feed the environment faces
+                crate::app::fe_enh::tag_room_piece(&mut its, &mut self.fe.enh_room, enh_fe.0, enh_fe.1 && passes_room.len() == FRONT_END_PASSES.len());
+                items.extend(its);
                 // the effect pass of the ordinary draw (the reflection pass is the model alone)
                 if !reflect {
                     self.fe_lamp_items(m, at, ROOM_LAMPS, &mut items);
@@ -982,7 +1021,7 @@ impl App {
             // (0x4FC20E…0x4FC3C3); none running: `Knockout.Track`'s linked row (slot 0x78, then
             // 0x4FA690, 0x4FC3CD…0x4FC411) and nothing else — `rev` / `mir` keep the zeros
             // 0x4FC0E3 / 0x4FC0E6 wrote, so the wall shows the selected row forward and unmirrored
-            game_type::KNOCKOUT => match self.knockout.as_ref().filter(|k| k.state.active) {
+            game_type::KNOCKOUT => match self.ko.knockout.as_ref().filter(|k| k.state.active) {
                 Some(k) => {
                     let r = m.ko_row(k.state.race_index.max(0) as usize);
                     (m.tracks.get(r.track_idx)?.clone(), r.backwards, r.mirror)
@@ -1088,6 +1127,8 @@ impl App {
         for n in 20..=31u8 {
             self.fe.room[1].1.set_channel_vec(n, [turn, 0.0, 0.0]);
         }
+        // ENHANCEMENT E52 (FE-WALLSEAM): the panels meet; off (also F12 / `NFS_ENH=off`) = the original's panels
+        self.fe.room[1].1.seam_closed = self.renderer.as_ref().is_some_and(|r| r.enhancements().is_on(nfs_renderer::E52));
         use std::f32::consts::TAU;
         let place = |y: f32| Mat4::from_translation(Vec3::new(-pos[0], pos[1], pos[2])) * Mat4::from_rotation_x(xrot * TAU) * Mat4::from_rotation_y(-y * TAU);
         let mut items = self.fe.room[0].1.draw_items_block(nfs_game::world::CarPose::still(place(yrot)), &FRONT_END_PASSES, room_light);
@@ -1150,11 +1191,18 @@ impl App {
                 // (0x4D2570 0x4D27B0…0x4D27D8 reads slot 0x84 of `[[[fe+0xD8]]]`; 0x4D1BD0 swaps it
                 // only when that name differs), so an overlay keeps the covered screen's
                 let base = self.fe.layout_under.first().map_or(l, |(_, u)| u);
+                base.background_take_front_transition(front);
                 v.extend(base.background_sprites(aspect, &self.fe.strings, &|a| self.accessor_value(a)));
                 v.extend(self.fe_career_tabs(aspect));
                 // the first layer's screen (0x4D30F8…0x4D3114), then the bottom bar (slot 0x3C,
                 // 0x4D3166, the bar made at 0x4D39D3), then the layers 1… (0x4D323E skips index
                 // 0, 0x4D3250) — so a layer raised over the first covers the bar
+                // the pointer is drawn once, last (0x4E1C90 at 0x4D32EF): every screen of the frame holds its own back
+                let drawn: Vec<&nfs_game::layout::LayoutScreen> =
+                    self.fe.layout_under.iter().map(|(_, u)| u).chain(std::iter::once(l)).chain(self.fe.layout_bottom.iter()).collect();
+                for u in &drawn {
+                    u.hold_cursor(true);
+                }
                 let screen = |v: &mut Vec<Sprite>, u: &nfs_game::layout::LayoutScreen, sel: Option<usize>| {
                     v.extend(u.sprites_own(aspect, &self.fe.strings, sel, &|a| self.accessor_value(a)));
                 };
@@ -1179,6 +1227,17 @@ impl App {
                 // a dialog over everything (§4.147)
                 if let Some((d, _)) = &self.fe.dialog {
                     v.extend(l.dialog_sprites(d, aspect, &self.fe.strings, self.fe.mouse_down));
+                }
+                // PORT-DEVIATION D64: the pad's keys beside the bottom bar's buttons while a standard pad is connected
+                v.extend(self.fe_pad_glyphs(aspect));
+                // last of the frame, over the layers, the bar and the dialog: one pointer in the highest shape any screen
+                // asked for (0x4E1E50 → 0x4E1C90 at 0x4D32EF), at the front screen's pointer
+                let shape = drawn.iter().filter_map(|u| u.cursor_request()).max();
+                for u in &drawn {
+                    u.hold_cursor(false);
+                }
+                if let Some(shape) = shape {
+                    l.pointer_sprite(&mut v, aspect, shape);
                 }
                 // the port's own key-hint line, a diagnostic the original has no counterpart
                 // to: drawn only under `NFS_FE_HINTS` (decided 2026-09-27 — until

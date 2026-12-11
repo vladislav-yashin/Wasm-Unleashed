@@ -18,9 +18,10 @@ impl App {
 
     /// Act on a dialog's answer (the callers' polls of slots 18/19). Returns whether the front
     /// end is leaving.
-    pub(crate) fn fe_dialog_answer(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn fe_dialog_answer(&mut self, event_loop: &LoopCtl) -> bool {
         match self.fe.dialog_answer.take() {
-            // 0x50CC4F: "yes" to 811 is 0x4D56E0(0) — the front end is over
+            // 0x50CC4F: "yes" to 811 is 0x4D56E0(0) — the front end is over, and its tail saves
+            // the profile (0x4D52EA) before main quits
             Some((true, DialogFor::Quit)) => {
                 self.quit_game(event_loop);
                 true
@@ -81,6 +82,11 @@ impl App {
             // 0x5097C2's input dialog: another name, and the join goes again under it
             Some((true, DialogFor::NetName)) => {
                 let typed = self.fe.dialog_input.take().unwrap_or_default();
+                // an internet link: the entry server again, under the new name (0x509905…0x509978)
+                if self.internet_session() && !typed.trim().is_empty() {
+                    self.lobby_persona_retry(typed.trim());
+                    return false;
+                }
                 let host = self.net.session.as_ref().and_then(|n| n.host_addr());
                 if let (Some(host), false) = (host, typed.trim().is_empty()) {
                     self.fe_session_leave();
@@ -96,6 +102,10 @@ impl App {
                 let name: String = typed.chars().take(netplay::GAME_NAME_MAX).collect();
                 if let Err(e) = nfs_platform::fs::write(netplay::game_name_path(), &name) {
                     tracing::debug!(error = %e, "Comms.GameName not kept");
+                }
+                if self.internet_session() {
+                    self.lobby_create(&name);
+                    return false;
                 }
                 let opened = self.net.lobby.as_ref().map(|l| l.create(&name));
                 if let Some(r) = opened {
@@ -296,12 +306,13 @@ impl App {
         let account = self.fe.game_type == game_type::TOURNAMENT && !slot_ac(&list);
         let layered = self.fe.nav.bottom_covered();
         let Some(b) = self.fe.layout_bottom.as_mut() else { return };
-        // 0x4D1E70 after the open: the bar is covered while more than one layer is open
-        // (0x4D1F4C), which disables every button whose template has the state (0x4C7E62);
-        // uncovering is left to the dialog step, which also covers it for a dialog
-        if layered {
-            b.set_covered(true);
-        }
+        // 0x4D1E70 after the open: the bar is covered while more than one layer is open and
+        // **uncovered** otherwise (0x4D1F4C: 0x4E08C0 / 0x4E08A0 on the layer count), which
+        // disables every button whose template has the state (0x4C7E62); a dialog covers it
+        // again on the dialog step. The port used to leave the uncovering to that step, so a
+        // still taken right after a layer closed (`NFS_FE_KEYS` on the main menu's player
+        // dialog) showed `опции...` / `выход` covered — grey, and their icons dim.
+        b.set_covered(layered);
         for (index, which) in b.widgets_named(&NAMES) {
             match which {
                 0 => b.set_disabled_flag(index, !back),
@@ -316,15 +327,22 @@ impl App {
     /// **0x4C9470**: unless disabled, sound 5, then the callback (0x50D6D0) and the destination.
     /// `QUIT` raises the exit dialog; `GOBACK` and `PLAYGAME` are the port's own back and race
     /// paths; `OPTIONS` is `fe_options`.
-    pub(crate) fn fe_bottom_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn fe_bottom_click(&mut self, event_loop: &LoopCtl) -> bool {
         let Some(b) = self.fe.layout_bottom.as_ref() else { return false };
         let Some(hit) = b.hovered() else { return false };
         if b.widget_disabled(hit) {
             return true;
         }
         let Some(c) = b.controls().into_iter().find(|c| c.index == hit) else { return false };
+        self.fe_bottom_callback(c.callback.as_deref(), event_loop);
+        true
+    }
+
+    /// What a release on a bottom-bar button runs, by its callback (the mouse's [`Self::fe_bottom_click`] and the
+    /// pad's Start / Y / View, D54): sound 5, then the callback.
+    pub(crate) fn fe_bottom_callback(&mut self, callback: Option<&str>, event_loop: &LoopCtl) {
         self.fe_sound(5);
-        match c.callback.as_deref() {
+        match callback {
             // slot 0xBC — `carsetup`'s 0x4F1D00 asks 0x502420 first
             Some("QUIT") => {
                 if !self.fe_carsetup_blocked() {
@@ -341,7 +359,6 @@ impl App {
             Some("OPTIONS") => self.fe_options(),
             other => tracing::info!(callback = ?other, "bottom bar callback not ported"),
         }
-        true
     }
 
     /// `OPTIONS` — `bottombar.lay`'s `ID_OPTIONSBUTTON`, which has no `destination`. The name is
@@ -397,70 +414,62 @@ impl App {
     }
 
     /// **0x4D2100(`name`, `offset`, `record`)** — the manager's open (`nfs_game::layout::nav`):
-    /// `offset > 0` a new layer, `< 0` (two layers or more) the top one closed and the one under
-    /// it takes the screen, else the top layer's screen replaced; `record` puts the name on that
-    /// layer's history. Then sound 0 (0x4D23D0) and the screen itself (`open_layout`, which runs
-    /// 0x4D1BD0 and the bottom bar).
+    /// `offset > 0` a new layer, `< 0` (two layers or more) the top one's screen sent out and the
+    /// open on the layer under it, else the open on the top layer; `record` puts the name on that
+    /// layer's history. Then sound 0 (0x4D23D0) and 0x4D1BD0 ([`Self::fe_manager_refresh`]).
+    ///
+    /// An open on a layer that has a screen does not show the new one: 0x4D5DF0 parks it on the
+    /// layer's `+4` and sends the screen on show out (slot 0x7C); the front end's tick swaps them
+    /// once the out is over ([`Self::fe_layers_tick`], 0x4D2570). A layer with a swap already
+    /// pending ignores the open (0x4D5DFB). Only a new, empty layer shows its screen at once.
     pub(crate) fn fe_open(&mut self, name: &str, offset: i32, record: bool) {
-        let layers = self.fe.nav.layers.len();
-        let shown = self.fe.nav.open(name, offset, record);
-        tracing::debug!(name, offset, record, nav = self.fe.nav.describe(), "front end: 0x4D2100");
+        let step = self.fe.nav.open(name, offset, record);
+        tracing::debug!(name, offset, record, ignored = step.ignored, nav = self.fe.nav.describe(), "front end: 0x4D2100");
         self.fe_sound(0);
-        match self.fe.nav.layers.len().cmp(&layers) {
-            // the screen on show stays, under the new layer
-            std::cmp::Ordering::Greater => self.fe_push_under(),
-            // the top layer closed; the one under it takes the destination, so its screen goes
-            std::cmp::Ordering::Less => {
-                if let Some((_, old)) = self.fe.layout_under.pop() {
-                    self.fe_screen_gone(&old);
-                }
-            }
-            std::cmp::Ordering::Equal => {}
+        // the screen on show stays, under the new layer (0x4D1E70 covers it)
+        if step.pushed {
+            self.fe_push_under();
         }
-        if let nfs_game::layout::nav::Shown::Screen(n) = shown {
+        self.fe_base_pending_sync();
+        for i in step.out {
+            self.fe_layer_out(i);
+        }
+        if let Some(n) = step.now {
             self.open_layout(&n);
         }
+        self.fe_manager_refresh();
     }
 
-    /// **0x4D23F0(`arg`)** — the manager's back: −1 empties the top layer's history and closes
-    /// it (sound 4); anything else is 0x4D5FB0 on the top layer — drop the last name and show the
-    /// one before (sound 1), or, with none before it, close the layer (sound 4); an empty history
-    /// does nothing. A closed layer uncovers the one under it, whose screen the original never
-    /// freed — the port keeps it loaded too (`fe_push_under` / `fe_pop_under`). The last layer
-    /// closing ends the front end; the port has no main loop around
-    /// it to go back to, so it leaves the program as its old back did at the bottom of its stack.
-    pub(crate) fn fe_back(&mut self, arg: i32, event_loop: &ActiveEventLoop) {
-        use nfs_game::layout::nav::Shown;
-        let layers = self.fe.nav.layers.len();
-        let shown = self.fe.nav.back(arg);
+    /// **0x4D23F0(`arg`)** — the manager's back: −1 empties the top layer's history and sends its
+    /// screen out (sound 4); anything else is 0x4D5FB0 on the top layer — drop the last name and
+    /// park the one before on `+4` (sound 1), or, with none before it, leave the layer to close
+    /// (sound 4) — and the screen on show goes out either way; an empty history does nothing.
+    /// The swap, or the pop of the emptied layer that uncovers the one under it (whose screen the
+    /// original never freed — the port keeps it loaded, `fe_push_under` / `fe_pop_under`), is the
+    /// tick's once the out is over ([`Self::fe_layers_tick`]). The last layer closing ends the
+    /// front end; the port has no main loop around it to go back to, so it leaves at once.
+    pub(crate) fn fe_back(&mut self, arg: i32, event_loop: &LoopCtl) {
+        let step = self.fe.nav.back(arg);
         tracing::debug!(arg, nav = self.fe.nav.describe(), "front end: 0x4D23F0");
-        match shown {
-            Shown::Nothing => {}
-            Shown::Ended => {
-                // the last layer closes: its screen gets `NOTINUSE` (0x4D5610), which stores the
-                // Display options when that screen is the Options one (N02)
-                if self.fe.layout_preview.as_ref().is_some_and(|l| Self::fe_list_of(l) == "ID_OPTIONSSCREEN") {
-                    self.hud_cfg_apply();
-                }
-                self.fe_sound(4);
-                self.quit_game(event_loop);
-            }
-            Shown::Screen(n) => {
-                let closed = layers - self.fe.nav.layers.len();
-                self.fe_sound(if arg == -1 || closed > 0 { 4 } else { 1 });
-                if closed == 0 {
-                    self.open_layout(&n);
-                } else {
-                    // the closed layers' screens go; the one under them is shown again
-                    for _ in 1..closed {
-                        if let Some((_, old)) = self.fe.layout_under.pop() {
-                            self.fe_screen_gone(&old);
-                        }
-                    }
-                    self.fe_pop_under();
-                }
-            }
+        if step.nothing {
+            return;
         }
+        if step.ended {
+            // the last layer closes: its screen gets `NOTINUSE` (0x4D5610), which stores the
+            // Display options when that screen is the Options one (N02)
+            if self.fe.layout_preview.as_ref().is_some_and(|l| Self::fe_list_of(l) == "ID_OPTIONSSCREEN") {
+                self.hud_cfg_apply();
+            }
+            self.fe_sound(4);
+            self.quit_game(event_loop);
+            return;
+        }
+        self.fe_sound(if arg == -1 || step.back_to.is_none() { 4 } else { 1 });
+        self.fe_base_pending_sync();
+        for i in step.out {
+            self.fe_layer_out(i);
+        }
+        self.fe_manager_refresh();
     }
 
     /// The screen's callback list's **slot 0xB4** — what `GOBACK` (0x50E5A0),
@@ -478,7 +487,7 @@ impl App {
     ///   session) and `ID_PEERTOPEERIP` / `ID_COMMSSERVERSCREEN` 0x50B4C0 (0x48E9C0): the session
     ///   is left (`fe_session_leave`, §4.169.4), then the back;
     /// * the LAN / modem / web lists' 0x506CB0 is `jmp 0x50CBF0`.
-    pub(crate) fn fe_back_callback(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn fe_back_callback(&mut self, event_loop: &LoopCtl) {
         // slot 0xB4 of `[fe+0xE0]` (the `b` key 0x4D2A6B, `GOBACK` 0x50E5A0): the bottom layer's
         // list, so a back pressed on an overlay runs the covered screen's list's
         // override — `settings` over `carsetup` asks 0x502420 first, over a comms screen leaves the
@@ -490,7 +499,7 @@ impl App {
             "ID_CARSETUP" if self.fe_carsetup_blocked() => return,
             // 0x509170 (`[+0x286]` = 1 first) / 0x50A4B0 (once, `[+0x291]`): 0x48E6F0 when the
             // session `[0x628C70]` is linked (`+8`) and not ejected (`+0xBF`)
-            "ID_COMMSCREATESCREEN" | "ID_COMMSJOINSCREEN" => self.fe_session_leave(),
+            "ID_COMMSCREATESCREEN" | "ID_COMMSJOINSCREEN" => self.fe_game_back(),
             // 0x50B4C0: 0x48E9C0 whenever the session object exists
             "ID_PEERTOPEERIP" | "ID_COMMSSERVERSCREEN" => self.fe_session_leave(),
             _ => {}

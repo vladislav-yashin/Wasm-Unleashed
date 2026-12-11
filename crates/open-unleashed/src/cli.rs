@@ -9,15 +9,18 @@
 //!
 //! ```text
 //! porsche [track] [car] [sim] [--fe[=layout]] [--layout NAME] [--layout-sweep] [--debug-menu]
-//!         [--screenshot out.png] [--autotest SECS [--follow]] [--opponents N] [--laps N]
+//!         [--screenshot out.png [--perf-bench N]] [--autotest SECS [--follow]] [--opponents N] [--laps N]
 //!         [--quick-knockout] [--backwards] [--mirror] [--record run.csv] [--replay FILE]
-//!         [--career ID] [--mission]
+//!         [--career ID] [--mission] [--resim PACKAGE [--resim-out REPORT]]
 //!         [--net host[:PORT] | --net join:HOST[:PORT] [--net-name NAME]] [--net-browse SECS]
+//! open-unleashed --export-textures DIR
 //! ```
 
 /// The flags that take a value: the token after one of them is never a positional argument.
-const FLAGS_WITH_VALUE: [&str; 11] = [
+const FLAGS_WITH_VALUE: [&str; 15] = [
+    "--export-textures",
     "--screenshot",
+    "--perf-bench",
     "--autotest",
     "--opponents",
     "--record",
@@ -28,10 +31,12 @@ const FLAGS_WITH_VALUE: [&str; 11] = [
     "--net",
     "--net-name",
     "--net-browse",
+    "--resim",
+    "--resim-out",
 ];
 
 /// The flags that make a run scripted (no focus taken, see `NO_FOCUS`), by presence alone.
-const SCRIPTED_FLAGS: [&str; 4] = ["--autotest", "--screenshot", "--layout-sweep", "--record"];
+const SCRIPTED_FLAGS: [&str; 5] = ["--autotest", "--screenshot", "--layout-sweep", "--record", "--resim"];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Cli {
@@ -42,6 +47,10 @@ pub(crate) struct Cli {
     pub options: Vec<String>,
     /// `--replay <file>`: play back a recording the port saved
     pub replay: Option<String>,
+    /// `--resim <package.json>`: re-simulate an input-exchange race from a server's record (`nfs_game::resim`, `RE/notes/lobby.md` section 15)
+    pub resim: Option<String>,
+    /// `--resim-out <report.json>`: where the re-simulation writes its report
+    pub resim_out: Option<String>,
     /// `--career <id>`: start the next event of tournament `<id>` from the saved career
     pub career: Option<i16>,
     /// `--mission`: start the current Factory Driver mission headlessly
@@ -66,6 +75,9 @@ pub(crate) struct Cli {
     pub mirror: bool,
     /// `--screenshot <file.png>`
     pub screenshot: Option<String>,
+    /// **TEST GLUE** `--perf-bench <frames>` (with `--screenshot`): before the still, the frame is drawn again and timed,
+    /// warm-up frames then `<frames>` measured ones, and one `PERF` line is logged (`app/scripted.rs`, `run_perf_bench`)
+    pub perf_bench: Option<u32>,
     /// `--layout-sweep`
     pub layout_sweep: bool,
     /// `--fe` / `--fe=<layout>`: the layout named, `QuickRace` when none is (the first token
@@ -87,9 +99,17 @@ pub(crate) struct Cli {
     pub net_browse: Option<f32>,
     /// one of `--autotest`, `--screenshot`, `--layout-sweep`, `--record` given
     pub scripted: bool,
+    /// ENHANCEMENT E41: `--export-textures <dir>`: write every texture of the install under its HD pack name into `<dir>` and quit
+    pub export_textures: Option<String>,
 }
 
 impl Cli {
+    /// **TOOLING:** `--resim` runs with no window, no GPU device, no audio device and no controller layer (the server's plain Linux
+    /// box has none of them), unless `NFS_RESIM_GPU=1` asks for the windowed scripted run it used to be (the equivalence check of the two).
+    pub(crate) fn headless_resim(&self) -> bool {
+        self.resim.is_some() && nfs_game::config::cfg().nfs_resim_gpu.is_off()
+    }
+
     /// The process's own arguments, the program name skipped.
     pub(crate) fn from_env() -> Self {
         {
@@ -126,6 +146,8 @@ impl Cli {
             positional,
             options,
             replay: value("--replay").cloned(),
+            resim: value("--resim").cloned(),
+            resim_out: value("--resim-out").cloned(),
             career: value("--career").and_then(|v| v.parse().ok()),
             mission: has("--mission"),
             autotest_flag: has("--autotest"),
@@ -138,6 +160,7 @@ impl Cli {
             backwards: has("--backwards"),
             mirror: has("--mirror"),
             screenshot: value("--screenshot").cloned(),
+            perf_bench: value("--perf-bench").and_then(|v| v.parse().ok()),
             layout_sweep: has("--layout-sweep"),
             fe: args.iter().find(|a| a.starts_with("--fe")).map(|a| match a.split_once('=') {
                 Some((_, name)) if !name.is_empty() => name.to_string(),
@@ -151,6 +174,7 @@ impl Cli {
             net_name: value("--net-name").cloned(),
             net_browse: value("--net-browse").and_then(|v| v.parse().ok()),
             scripted: SCRIPTED_FLAGS.iter().any(|f| has(f)),
+            export_textures: value("--export-textures").cloned(),
         }
     }
 }

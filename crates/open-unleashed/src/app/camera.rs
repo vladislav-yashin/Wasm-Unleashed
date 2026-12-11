@@ -2,6 +2,9 @@
 
 use crate::*;
 
+mod build;
+mod pass;
+
 impl App {
     /// The shadow projector a car at `pos` takes, 0x43A6F1 → 0x456160 (`crp-geometry.md` §8),
     /// only while `[0x6197CA]` is set — `Graphics.CarChrome` = High (0x44EF19…0x44EF33; Low and
@@ -47,7 +50,7 @@ impl App {
         if let Some(v) = self.replay_view() {
             return v;
         }
-        if self.anim_cam != AnimCamSlot::Off {
+        if self.cam.anim_cam != AnimCamSlot::Off {
             return 0x0E;
         }
         self.camera_cycle
@@ -82,6 +85,11 @@ impl App {
         if self.fe0 && self.registry.get("fe").is_some_and(|v| v.trim().parse::<u32>() == Ok(0)) {
             return self.registry.u32("linear_track", 0) != 0;
         }
+        self.track_is_linear()
+    }
+
+    /// The track's own record says point-to-point (`!circuit`; a track with no record is a circuit).
+    pub(crate) fn track_is_linear(&self) -> bool {
         !self.records.track(&self.track.name).map(|t| t.circuit).unwrap_or(true)
     }
 
@@ -146,16 +154,16 @@ impl App {
     /// nothing moved it off 0x0E.
     pub(crate) fn camera_anim_step(&mut self, tick: u64, car_pos: Vec3, car_rot: Quat) -> Option<(Vec3, glam::Mat3)> {
         let held = nfs_game::config::cfg().nfs_view.as_str().and_then(|v| v.parse::<u16>().ok()) == Some(0x0E);
-        if held && self.anim_cam == AnimCamSlot::Off {
-            self.anim_cam = AnimCamSlot::Start;
+        if held && self.cam.anim_cam == AnimCamSlot::Off {
+            self.cam.anim_cam = AnimCamSlot::Start;
         }
-        if self.anim_cam == AnimCamSlot::Start {
+        if self.cam.anim_cam == AnimCamSlot::Start {
             self.anim_cam_pick(0);
         }
         if !held && self.replay_view().is_some() {
-            self.anim_cam = AnimCamSlot::Off;
+            self.cam.anim_cam = AnimCamSlot::Off;
         }
-        let AnimCamSlot::Playing { index, start } = self.anim_cam else { return None };
+        let AnimCamSlot::Playing { index, start } = self.cam.anim_cam else { return None };
         // `tick` is the count of ticks done: the update of the count's last tick runs at `gGameTick = tick − 1`
         // (0x414FF0 counts at its end; its Sc64 dispatch reads the pre-increment value). PA-SCENES: the original's
         // slot 0 per tick (gdb, eye `0x627EA4`) leaves the animation on the update at gGameTick 273 (the first
@@ -174,7 +182,7 @@ impl App {
                     self.anim_cam_pick(tick);
                     return self.camera_anim_step(tick, car_pos, car_rot);
                 }
-                self.anim_cam = AnimCamSlot::Off;
+                self.cam.anim_cam = AnimCamSlot::Off;
                 None
             }
         }
@@ -182,32 +190,127 @@ impl App {
 
     /// 0x462F58…0x462F64: the next `CmAn` player into the slot, started at game tick `start`.
     fn anim_cam_pick(&mut self, start: u64) {
-        self.anim_cam = match nfs_game::camera::anim_cam::pick(&mut self.anim_cam_counter, self.cam_anims.len()) {
+        self.cam.anim_cam = match nfs_game::camera::anim_cam::pick(&mut self.cam.anim_cam_counter, self.cam_anims.len()) {
             Some(index) => AnimCamSlot::Playing { index, start },
             None => AnimCamSlot::Off,
         };
-        tracing::debug!(state = ?self.anim_cam, "AnimCam pick (0x471A50)");
+        tracing::debug!(state = ?self.cam.anim_cam, "AnimCam pick (0x471A50)");
     }
 
     pub(crate) fn camera_slot_reset(&mut self) {
         let forced = nfs_game::config::cfg().nfs_camera.as_str().and_then(|v| v.parse::<u8>().ok());
         self.camera_mode = forced.unwrap_or(0);
-        self.anim_cam = if forced.is_some() { AnimCamSlot::Off } else { AnimCamSlot::Start };
-        self.chase_offset = None;
-        self.chase_prev = None;
-        self.slot_view = None;
-        self.chase_settle = 0;
-        self.look_yaw = None;
-        self.orbit = Orbit::default();
-        self.camera_tick = 0;
+        self.cam.anim_cam = if forced.is_some() { AnimCamSlot::Off } else { AnimCamSlot::Start };
+        self.cam.chase_offset = None;
+        self.cam.cam_follow = None;
+        self.cam.slot_view = None;
+        self.cam.chase_settle = 0;
+        self.cam.look_yaw = None;
+        self.cam.orbit = Orbit::default();
+        self.cam.camera_tick = 0;
         self.audio_cam = None;
-        self.cam_hist.clear();
-        self.flip_side = None;
-        self.slot_eye = None;
+        self.cam.cam_hist.clear();
+        self.cam.flip_side = None;
+        self.cam.slope_wrong = None;
+        self.cam.slot_eye = None;
         // the pass's SetSlotView zeroes the wander too (0x4657A0…0x4657F3)
-        self.replay_wander = Default::default();
-        self.circle = (nfs_game::camera::CircleCam::default(), 0xFFFF, 0);
+        self.cam.replay_wander = Default::default();
+        self.cam.circle = (nfs_game::camera::CircleCam::default(), 0xFFFF, 0);
         self.cam_slice = None;
+    }
+}
+
+/// The state of the camera slot (the original's slot 0 and what `SetSlotView` 0x465790, `AnimCam` 0x462F30 and the views' updates keep
+/// in it, apart from the camera matrix [`App::camera`] and the trackside cameras' TV slot): the part [`CamSlotState`] swaps for the audio
+/// listener's second copy of the slot.
+#[derive(Debug, Clone)]
+pub(crate) struct CameraSlot {
+    /// Camera slot 0 on **`AnimCam`** (view 0x0E), the race's opening animation
+    /// (`nfs_game::camera::anim_cam`): 0x4640B0 puts every pass's slot on it, 0x462F30 plays one
+    /// of the track's `CmAn` paths and gives the slot `car[n].camera[0]` when it is over.
+    pub(crate) anim_cam: AnimCamSlot,
+    /// `[0x62893C]`, the `CmAn` rotation counter 0x471A50 steps before each pick — a `.bss` word
+    /// nothing resets, so it runs on across races and sessions.
+    pub(crate) anim_cam_counter: u32,
+    /// The chase camera's slot state (0x461E80): the eye's offset from the car `+0x08`, the view it
+    /// was built for, and the `+0xC1` settle count SetSlotView starts at 0x32 (0x465848).
+    pub(crate) chase_offset: Option<(Vec3, u16)>,
+    pub(crate) chase_settle: u8,
+    /// PORT-DEVIATION D8 (camera followers): the follower views' offset from the car as of the previous and the
+    /// latest game tick, and the latest tick's pose; the draw interpolates between them ([`CamFollow`]).
+    pub(crate) cam_follow: Option<CamFollow>,
+    /// The view slot 0 was on at the last camera pass: a change is a SetSlotView, whose seed 0x465CF0 of the
+    /// offset `+0x08` (`chase_offset`) the pass applies. `None` until the first pass (the race's init).
+    pub(crate) slot_view: Option<u16>,
+    pub(crate) slot_seen: (u32, u32),
+    /// The bumper / driver slot's look-around yaw `+0xC6` in degrees (0x4611C0,
+    /// `camera::look_step`) and the view it belongs to; a view switch starts it again at 0
+    /// (SetSlotView 0x4658B2).
+    pub(crate) look_yaw: Option<(i16, u16, bool)>,
+    /// Look left, right and forward — input bits 0x14 / 0x15 / 0x16 as `RaceFrame` last read them
+    /// (`[0x5E99B4]` / `[0x5E99AC]` / `[0x5E99A8]`, 0x415AFA…0x415B2C): held levels, not read
+    /// while the pause is on (0x415982), so they keep their value through it.
+    pub(crate) look_held: [bool; 3],
+    /// The pause orbit (0x4617C0): slot 0's yaw `+0xC6` / step `+0xC8` and its offset.
+    pub(crate) orbit: Orbit,
+    /// The game tick the camera slot was last updated for. The dispatcher 0x463C30 is a **64 Hz**
+    /// scheduler entry (`Sched_insert(Sc64, 0x463C30, 0)` at 0x414F8C, run by every `GameTick`
+    /// 0x414FF0), so the slot's followers (the chase / heli offset, the driver's head lag, the
+    /// look-around yaw, BlimpCam, CircleCam, SplineCam, 0x462B80's zoom) step once per game tick,
+    /// not once per drawn frame: a frame applies `tick − camera_tick` updates.
+    pub(crate) camera_tick: u64,
+    /// The last game ticks' [`CamTick`]s: a frame that spans several ticks steps the
+    /// chase / heli follower once per tick against that tick's own pose, as `Sc64` does. Not capped:
+    /// 0x4152E0's catch-up loop (0x415BD4, `[0x606AA0] <= [0x606A9C]`) has no bound on the ticks a
+    /// frame runs, so every tick the camera has not stepped yet stays (trimmed after each camera pass).
+    pub(crate) cam_hist: std::collections::VecDeque<CamTick>,
+    /// The roll-over camera's side, `+0xC3` bit 0 (0x463CC6…0x463CFB), latched on the first
+    /// tilted update and dropped once the car is upright again (`+0xC2` = 0, 0x463D03).
+    pub(crate) flip_side: Option<bool>,
+    /// ENHANCEMENT E48: the wrong-way side the chase / heli slope lift sampled by last (`camera::steady_slope_wrong`);
+    /// `None` with E48 off or outside a lifted view. Camera state only.
+    pub(crate) slope_wrong: Option<bool>,
+    /// The chase / heli slot's eye `+0x24` as its update left it (before the build's clamps, which
+    /// work on a copy, 0x4651BF…0x4651DB) — the "old eye" of the next update's ceiling test.
+    pub(crate) slot_eye: Option<Vec3>,
+    /// The playback's wander of the aim point (`camera::ReplayWander`, 0x464C2B…0x464E42) and the
+    /// (chosen camera, view word, trackside switch count) it was started under: SetSlotView
+    /// 0x465790 zeroes it, which the port takes as a change of that key, and at a pass's start
+    /// (`camera_slot_reset`). Read 2026-09-30: 0x465790 has five callers, all covered —
+    /// 0x413960 twice (the trackside switch: the count; and the mode-3 cop view 0x0B → 0x0A, guarded
+    /// by `[0x627F3C] == 10`, a word change), 0x4659E0 from 0x413EA0 (a replay's start) and 0x414850
+    /// (a race's start: `camera_slot_reset`), and 0x462F30's two (`AnimCam`, view 0x0E, ending in
+    /// SetSlotView(0x0A): the view word changes). So every SetSlotView either starts a pass or
+    /// changes one of the three — CONFIRMED, no approximation left.
+    pub(crate) replay_wander: (nfs_game::camera::ReplayWander, (u16, u16, u32)),
+    /// CircleCam's slot words (`camera::CircleCam`), the view they belong to and the trackside
+    /// switch count they were started under: SetSlotView resets the count on a view change and on
+    /// every enabled switch.
+    pub(crate) circle: (nfs_game::camera::CircleCam, u16, u32),
+}
+
+impl CameraSlot {
+    /// A fresh slot: the race's start state before `camera_slot_reset`.
+    pub(crate) fn new() -> Self {
+        CameraSlot {
+            anim_cam: AnimCamSlot::Off,
+            anim_cam_counter: 0,
+            chase_offset: None,
+            chase_settle: 0,
+            cam_follow: None,
+            slot_view: None,
+            slot_seen: (0, 0),
+            look_yaw: None,
+            look_held: [false; 3],
+            orbit: Orbit::default(),
+            camera_tick: 0,
+            cam_hist: Default::default(),
+            flip_side: None,
+            slope_wrong: None,
+            slot_eye: None,
+            replay_wander: Default::default(),
+            circle: (nfs_game::camera::CircleCam::default(), 0xFFFF, 0),
+        }
     }
 }
 
@@ -217,23 +320,7 @@ impl App {
 #[derive(Debug, Clone)]
 pub(crate) struct CamSlotState {
     pub(crate) camera: Camera,
-    pub(crate) anim_cam: AnimCamSlot,
-    pub(crate) anim_cam_counter: u32,
-    pub(crate) chase_offset: Option<(Vec3, u16)>,
-    /// Offset before the latest fixed camera update, for render interpolation only.
-    pub(crate) chase_prev: Option<(Vec3, u16)>,
-    pub(crate) chase_settle: u8,
-    pub(crate) slot_view: Option<u16>,
-    pub(crate) slot_seen: (u32, u32),
-    pub(crate) look_yaw: Option<(i16, u16, bool)>,
-    pub(crate) look_held: [bool; 3],
-    pub(crate) orbit: Orbit,
-    pub(crate) camera_tick: u64,
-    pub(crate) cam_hist: std::collections::VecDeque<CamTick>,
-    pub(crate) flip_side: Option<bool>,
-    pub(crate) slot_eye: Option<Vec3>,
-    pub(crate) replay_wander: (nfs_game::camera::ReplayWander, (u16, u16, u32)),
-    pub(crate) circle: (nfs_game::camera::CircleCam, u16, u32),
+    pub(crate) slot: CameraSlot,
     pub(crate) tv: Option<nfs_game::cameras::TvSlot>,
 }
 
@@ -269,6 +356,40 @@ pub(crate) struct Orbit {
 /// level `to`, and a new ramp of 0x3E8 ms starts. The value is `from + (to − from)·t` while
 /// `t = elapsed / duration` is at most 1 (`test ah, 0x41`), else `to` (and the duration is cleared).
 /// The clock is `GetTickCount` (0x53BFD0) — here the port's lamp clock in ms.
+/// PORT-DEVIATION D8 (the camera followers): the follower views (chase / heli 0x461E80 / 0x4623D0, the roll-over
+/// 0x461590, BlimpCam) keep an offset `eye - car` that moves once per game tick. The offset is stepped strictly
+/// on the tick poses (a pure function of the tick sequence, whatever the frame rate), the draw puts the eye at
+/// `lerp(prev, cur, alpha)` from the interpolated car, like every other thing D8 blends. At `alpha` 1 that is the
+/// original's eye (the tick's pose + this tick's offset).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CamFollow {
+    /// the view the offsets belong to
+    pub(crate) view: u16,
+    /// the offset as of the tick before the latest
+    pub(crate) prev: Vec3,
+    /// the offset as of the latest tick
+    pub(crate) cur: Vec3,
+    /// the car's pose at the latest tick (what the update read)
+    pub(crate) pose: (Vec3, Quat),
+}
+
+impl CamFollow {
+    /// The state after one update that has just produced the offset `off` against the tick pose `pose`.
+    /// `ticked`: the update advanced the follower by a game tick (not a frame between ticks); `fresh`: the
+    /// follower jumped (a view switch, a snap, the first update) — nothing to glide from, so `prev` = `off`.
+    pub(crate) fn update(old: Option<Self>, view: u16, off: Vec3, pose: (Vec3, Quat), ticked: bool, fresh: bool) -> Self {
+        match old {
+            Some(o) if o.view == view && !fresh => Self { view, prev: if ticked { o.cur } else { o.prev }, cur: off, pose: if ticked { pose } else { o.pose } },
+            _ => Self { view, prev: off, cur: off, pose },
+        }
+    }
+
+    /// The offset to draw at the fraction `alpha` of a tick (exactly `cur` at 1).
+    pub(crate) fn draw_offset(&self, alpha: f32) -> Vec3 {
+        if alpha >= 1.0 { self.cur } else { self.prev.lerp(self.cur, alpha.max(0.0)) }
+    }
+}
+
 /// What the camera slot's per-tick update reads of one game tick (0x463C30 on `Sc64`): the
 /// viewed car's pose at the end of that tick (`car+0x330` with the body lift, the matrix), the
 /// car's local velocity (the follow rate, the pull-back), its half length, and the race slice
@@ -344,6 +465,56 @@ pub(crate) fn look_target(left: bool, right: bool, back: bool, forward: bool) ->
     t
 }
 
+/// ENHANCEMENT E48: how far the car's heading must turn from the slice's perpendicular (`|forward · slice forward|`, the
+/// cosine of the angle to the slice's axis) before the slope lift's side follows a flip of the wrong-way flag. 0.5 = the
+/// heading 30° off the perpendicular (60° from the slice's axis either way). APPROXIMATION (not the original's: tuned on
+/// the CAM-JIT2 replay, where the stuck car rocks within a few degrees of the perpendicular, and wide enough that a car
+/// driven along the road — `|cos|` near 1 — and every real U-turn pass it).
+pub(crate) const STEADY_SLOPE_COS: f32 = 0.5;
+
+/// ENHANCEMENT E48: the wrong-way bit the chase / heli slope lift samples by (the step's sign, 0x461EE2…0x461EFC), given
+/// the bit the original reads (`car+0xD30 > 0`), the side the lift used last (`held`, `None` = no lift run yet in this
+/// slot) and the car's forward row · its slice's forward (`along`, what 0x4A7660 sets the counter by). A flip of the bit
+/// is taken only once the heading clearly points along or against the slice (`|along| >= STEADY_SLOPE_COS`); in the
+/// band round the perpendicular the last side is kept — so a car rocking across a slope no longer swings the eye by the
+/// lift's whole clamp range (race-logic §11.2, "Consequence (CAM-JIT2)"). Idempotent for one tick's inputs (a frame
+/// between two ticks re-runs it with the same ones). With E48 off the caller passes the bit through unchanged.
+pub(crate) fn steady_slope_wrong(held: Option<bool>, wrong: bool, along: f32) -> bool {
+    match held {
+        Some(h) if h != wrong && along.abs() < STEADY_SLOPE_COS => h,
+        _ => wrong,
+    }
+}
+
+/// ENHANCEMENT E48: the steady slope side.
+#[cfg(test)]
+mod steady_slope_tests {
+    use super::{STEADY_SLOPE_COS, steady_slope_wrong};
+
+    #[test]
+    fn a_flip_near_the_perpendicular_keeps_the_side() {
+        // the first run takes the original's bit
+        assert!(steady_slope_wrong(None, true, 0.0));
+        assert!(!steady_slope_wrong(None, false, 0.0));
+        // a car across the road rocking a few degrees either side of the perpendicular: the side holds
+        assert!(!steady_slope_wrong(Some(false), true, -0.05));
+        assert!(steady_slope_wrong(Some(true), false, 0.05));
+        // the bit agreeing with the side: unchanged
+        assert!(steady_slope_wrong(Some(true), true, 0.0));
+        assert!(!steady_slope_wrong(Some(false), false, 0.9));
+    }
+
+    #[test]
+    fn a_clear_turn_follows_the_original() {
+        // heading clearly against / along the slice: the flip is taken, as the original takes it
+        assert!(steady_slope_wrong(Some(false), true, -STEADY_SLOPE_COS));
+        assert!(steady_slope_wrong(Some(false), true, -1.0));
+        assert!(!steady_slope_wrong(Some(true), false, STEADY_SLOPE_COS));
+        // a counter held over a jump (airborne, 0x4A76E5) while the car already faces along: still the original's bit
+        assert!(steady_slope_wrong(Some(false), true, 0.95));
+    }
+}
+
 #[cfg(test)]
 mod look_tests {
     use super::look_target;
@@ -362,5 +533,72 @@ mod look_tests {
         assert_eq!(t(true, false, false, true), -45);
         assert_eq!(t(false, false, true, true), 90);
         assert_eq!(t(false, false, false, true), 0);
+    }
+}
+
+/// PORT-DEVIATION D8 (camera followers): the follower state is a function of the tick sequence alone, and the
+/// draw at `alpha` 1 is the tick's own offset.
+#[cfg(test)]
+mod follow_tests {
+    use super::CamFollow;
+    use glam::{Quat, Vec3};
+
+    /// a toy follower the way the chase update steps it: `cur += (target - cur) * k` once per tick, the target
+    /// turning with the car
+    fn drive(frames_per_tick: &[u32]) -> (Option<CamFollow>, Vec<Vec3>) {
+        let mut cur = Vec3::new(0.0, 2.0, -6.0);
+        let mut f: Option<CamFollow> = None;
+        let mut draws = Vec::new();
+        for (tick, &frames) in frames_per_tick.iter().enumerate() {
+            let yaw = 0.01 * tick as f32;
+            let pose = (Vec3::new(tick as f32 * 0.5, 0.0, 0.0), Quat::from_rotation_y(yaw));
+            let target = pose.1 * Vec3::new(0.0, 2.0, -6.0);
+            cur += (target - cur) * 0.1;
+            // the frame that holds the tick, then the frames between it and the next
+            for fr in 0..frames {
+                f = Some(CamFollow::update(f, 3, cur, pose, fr == 0, false));
+                draws.push(f.unwrap().draw_offset(fr as f32 / frames as f32));
+            }
+        }
+        (f, draws)
+    }
+
+    #[test]
+    fn follower_state_does_not_depend_on_the_frame_rate() {
+        let n = 200;
+        let one = drive(&vec![1; n]);
+        let two = drive(&vec![2; n]);
+        let three = drive(&vec![3; n]);
+        let mixed = drive(&(0..n).map(|i| [1, 2, 1, 3, 2][i % 5]).collect::<Vec<_>>());
+        assert_eq!(one.0, two.0);
+        assert_eq!(one.0, three.0);
+        assert_eq!(one.0, mixed.0);
+    }
+
+    #[test]
+    fn alpha_one_is_the_ticks_own_offset_and_alpha_zero_the_previous() {
+        let (f, _) = drive(&vec![2; 50]);
+        let f = f.unwrap();
+        assert_eq!(f.draw_offset(1.0), f.cur);
+        assert_eq!(f.draw_offset(0.0), f.prev);
+        assert_ne!(f.prev, f.cur);
+        let mid = f.draw_offset(0.5);
+        assert!((mid - (f.prev + f.cur) * 0.5).length() < 1e-6);
+    }
+
+    #[test]
+    fn a_fresh_follower_or_a_view_switch_does_not_glide() {
+        let pose = (Vec3::ZERO, Quat::IDENTITY);
+        let a = CamFollow::update(None, 3, Vec3::X, pose, true, false);
+        assert_eq!((a.prev, a.cur), (Vec3::X, Vec3::X));
+        let b = CamFollow::update(Some(a), 3, Vec3::Y, pose, true, false);
+        assert_eq!((b.prev, b.cur), (Vec3::X, Vec3::Y));
+        let c = CamFollow::update(Some(b), 4, Vec3::Z, pose, true, false);
+        assert_eq!((c.prev, c.cur), (Vec3::Z, Vec3::Z));
+        let d = CamFollow::update(Some(b), 3, Vec3::Z, pose, true, true);
+        assert_eq!((d.prev, d.cur), (Vec3::Z, Vec3::Z));
+        // a frame between ticks keeps the pair
+        let e = CamFollow::update(Some(b), 3, Vec3::Y, pose, false, false);
+        assert_eq!((e.prev, e.cur), (b.prev, b.cur));
     }
 }

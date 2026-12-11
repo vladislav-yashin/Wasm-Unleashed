@@ -20,7 +20,7 @@ impl App {
     /// row edits them), so they keep the start-up values (`fe.txt` / the command line) in every
     /// launch. *(2026-10-01: the knockout arm did not write `player_car_id`, so a
     /// Knockout round after a Single Race recorded the Single Race's car id in its replay setup.)*
-    pub(crate) fn text_menu_key(&mut self, key: MenuKey, event_loop: &ActiveEventLoop) {
+    pub(crate) fn text_menu_key(&mut self, key: MenuKey, event_loop: &LoopCtl) {
         let Some(m) = self.fe.menu.as_mut() else { return };
         let rows = m.rows();
         match key {
@@ -170,7 +170,7 @@ impl App {
                 let Some(car) = m.car().cloned() else { return };
                 // 0x4D52CB: a new series (`Knockout_start` 0x4DDF30) unless one is running
                 // (0x4DDF00), then the round's set-up from the block and the live rows / cars
-                if !self.knockout.as_ref().is_some_and(|k| k.state.active) {
+                if !self.ko.knockout.as_ref().is_some_and(|k| k.state.active) {
                     self.knockout_start();
                 }
                 let Some(track_name) = self.knockout_round() else { return };
@@ -223,7 +223,7 @@ impl App {
             MenuKey::Enter => {
                 let Some(car) = m.car().cloned() else { return };
                 let track_name = m.track().to_string();
-                self.player_grid_override = None;
+                self.ko.player_grid_override = None;
                 let template = m.race_template();
                 self.opp_choice = m.opp_car as u32;
                 self.player_car_id = Some(car.id);
@@ -292,6 +292,8 @@ impl App {
                     }
                 }
             }
+            // the layout screens' pad keys (D54) are not the developer menu's
+            MenuKey::Play | MenuKey::Options | MenuKey::Quit | MenuKey::TabPrev | MenuKey::TabNext | MenuKey::PageUp | MenuKey::PageDown | MenuKey::ScrollUp | MenuKey::ScrollDown => {}
         }
     }
 }

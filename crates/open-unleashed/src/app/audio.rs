@@ -177,11 +177,12 @@ impl App {
     /// So a screen with the same pattern as the one before leaves the song playing (93 of the 98
     /// layouts carry `menu*`), `NONE` (`Options`, `careerfirst`, `chroniclemovie`,
     /// `chroniclemoviemain`) silences it and `dogface` (`endofera`) matches no stream even as
-    /// `*-dogface`, so the old song stops and nothing starts (the era show has its own movie). `[this+0x10C]` is empty on
-    /// every entry, so the first screen after start-up starts a `menu*` song — and so does the
-    /// first one after a race, which the loading screen's last frame then stops again at once
-    /// (`fe_loading_frame`, 0x4DDA00(9) after 0x4D1BD0): the original comes back from a race
-    /// silent until a screen with another pattern plays.
+    /// `*-dogface`, so the old song stops and nothing starts (the era show has its own movie). The first screen
+    /// after start-up starts a `menu*` song — and so does the first one after a race, which the loading screen's
+    /// last frame then stops at once (`fe_loading_frame`, 0x4DDA00(9) after 0x4D1BD0); but every entry then empties
+    /// `[this+0x10C]` and runs 0x4D1BD0 once more before its loop (0x4D5273…0x4D5289, [`App::fe_music_restart`]),
+    /// so the menu music is back right after a race. (Measured on the running
+    /// original: the return from a race is not silent.)
     /// The front end plays with the shuffle forced on (`[0x65B928]`, `MusicPlayer::set_front_end`).
     /// The two stops fade: `MusicStop(1500)` takes the old song out over 1.5 s and the new one
     /// starts when it is silent (`MusicPlayer::stop_fade`, `request`; 0x4AE3C0, 0x4AE4D0's swap,
@@ -231,8 +232,18 @@ impl App {
             }
             self.fe.list_current = list;
         }
-        let Some(l) = self.fe_base_layout() else { return swapped };
-        let pattern = l.music_pattern().unwrap_or("menu*").to_string();
+        self.fe_apply_music_pattern();
+        swapped
+    }
+
+    /// 0x4D1BD0's music half (0x4D1CFC…0x4D1E18) on the bottom layer's **pending-else-current**
+    /// screen (`fe_base_attr`): an open that sends the screen out changes the song at the open,
+    /// not at the swap (FE-OUTTRANS).
+    pub(crate) fn fe_apply_music_pattern(&mut self) {
+        if self.fe_base_layout().is_none() {
+            return;
+        }
+        let pattern = self.fe_base_attr("musicfile").filter(|s| !s.is_empty()).unwrap_or_else(|| "menu*".to_string());
         if pattern != self.fe.music_current {
             let play = pattern != "NONE";
             let p = pattern.clone();
@@ -249,7 +260,6 @@ impl App {
         if pattern == "NONE" {
             self.fe_music(|m, a, _| m.stop_fade(a, 150));
         }
-        swapped
     }
 
     /// **`FEMainScreen`'s tick 0x510210** (vtable 0x5B9D64 slot 1, the class `ID_MAINSCREEN` builds),
@@ -280,7 +290,7 @@ impl App {
             // window's event loop takes over (`start_idle_movie`, `finish_idle_movie`)
             self.fe_music(|m, a, _| m.stop_fade(a, 200));
             let scripted = NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed) && !PLAY_INTRO.load(std::sync::atomic::Ordering::Relaxed);
-            if scripted || self.screenshot.is_some() || self.window.is_none() {
+            if scripted || self.glue.screenshot.is_some() || self.window.is_none() {
                 // a scripted run plays no movies (as at the start-up)
                 self.finish_idle_movie();
             } else {
@@ -322,7 +332,7 @@ impl App {
     /// — nothing in a screenshot run. `f` gets the picks' draw, `0x538040() + GetTickCount()`
     /// (0x4AE4D0): the shared generator `fe_rng` and [`tick_count_ms`].
     pub(crate) fn fe_music(&mut self, f: impl FnOnce(&mut nfs_audio::music::MusicPlayer, &nfs_audio::AudioOutput, &mut dyn FnMut() -> u32)) {
-        if self.screenshot.is_some() {
+        if self.glue.screenshot.is_some() {
             return;
         }
         if self.snd.audio.is_none() {
@@ -458,7 +468,7 @@ impl App {
     /// `nfs_audio::fesfx::level` gives, silent at sound detail 3. The output opens and the bank
     /// loads on the first call; a screenshot run plays nothing.
     pub(crate) fn fe_sound(&mut self, slot: usize) {
-        if self.screenshot.is_some() {
+        if self.glue.screenshot.is_some() {
             return;
         }
         if self.snd.audio.is_none() {
@@ -557,14 +567,17 @@ pub(crate) struct AudioState {
     pub(crate) fe_sfx: Option<nfs_audio::fesfx::FeSfx>,
 }
 
-/// The wall event `WallImpulse` 0x494000 leaves for 0x40F740, from the impact the wall pass just
-/// left (`Vehicle::impact`, the largest `j` of the call): a hit (`0x40008 + class`) when
-/// `j ≥ speedEst/8`, else a scrape (`0x40015 + class`) — the rule the player's one-shot takes.
+/// The wall event `WallImpulse` 0x494000 leaves for 0x40F740 (kind word `car+0x438`, written by
+/// the pass's last contact with `j > 0`: a hit `0x40008 + class` or, when `speedEst/8 > j`, a
+/// scrape `0x40015 + class` — `Vehicle::last_wall_scrape` / `last_wall_class`) at the magnitude
+/// of the slot `car+0x430` as the wall pass left it (`Vehicle::contact_mag`, the pass's
+/// `max(slot, best)` 0x49557D…0x495594); nothing writes the slot after it unless it also
+/// replaces the event.
 pub(crate) fn wall_sfx(b: &nfs_physics::vehicle::Vehicle) -> nfs_audio::sfx::QueuedSfx {
-    if b.impact >= b.speed() / 8.0 {
-        nfs_audio::sfx::QueuedSfx::WallHit { j: b.impact, class: b.last_wall_class }
+    if b.last_wall_scrape {
+        nfs_audio::sfx::QueuedSfx::WallScrape { mag: b.contact_mag, class: b.last_wall_class }
     } else {
-        nfs_audio::sfx::QueuedSfx::WallScrape { speed: b.speed(), class: b.last_wall_class }
+        nfs_audio::sfx::QueuedSfx::WallHit { mag: b.contact_mag, class: b.last_wall_class }
     }
 }
 

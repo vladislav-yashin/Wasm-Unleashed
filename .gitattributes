@@ -1,0 +1,2 @@
+packaging/export_textures.bat whitespace=cr-at-eol
+third_party/wgpu-hal/src/vulkan/descriptor.rs whitespace=cr-at-eol

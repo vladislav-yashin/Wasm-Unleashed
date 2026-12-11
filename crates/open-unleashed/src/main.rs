@@ -31,20 +31,22 @@ mod hud;
 mod hud_str;
 mod hud_cfg;
 mod intro_run;
-mod netlobby;
+mod loopctl;
 mod netplay;
 mod parts_shop;
+mod power;
 use app::*;
 use hud::*;
+use loopctl::LoopCtl;
 
 use anyhow::Result;
 use career_ui::{CareerOpponent, CareerUi};
 use glam::{Mat4, Quat, Vec3};
 use nfs_assets::{GamePaths, car::{CarAssets, Paint}, track::TrackAssets};
-use nfs_game::layout::{ListCell, ListRow, TrackMapEvent};
+use nfs_game::layout::{CarRow, CarRowKind, ListCell, ListRow, TrackMapEvent};
 use nfs_game::{
     lanes::{LaneCar, lane_of, lane_span},
-    race::{RaceProgress, SliceTable, grid_pose},
+    race::{RaceProgress, SliceTable, grid_pose_with_offset},
     racecar::{Controller, RaceCar},
     records::{Records, format_ticks, format_time_dword},
     skill::{SkillEvent, SkillTest},
@@ -61,10 +63,9 @@ use nfs_physics::{
 use nfs_renderer::{Camera, Renderer, Scene, Sprite, TextureData, TextureId};
 use std::sync::Arc;
 use nfs_platform::time::{Duration, Instant};
-use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowId};
+use nfs_window::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use nfs_window::window::{Window, WindowId};
+use nfs_window::{ActiveEventLoop, ApplicationHandler, EventLoop, EventLoopOptions};
 
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -85,19 +86,146 @@ fn main() {
     }
 }
 
+/// ENHANCEMENT E41: `--export-textures <dir>`: every track's and car's textures as RGBA PNGs named by their HD pack keys
+/// (`nfs_assets::hdpack::export`, what `asset-extractor hd-export --all` writes), for a player to upscale x4 into `hd_textures/x4`.
+/// The end is shown in a box (a release build on Windows has no console).
+fn export_textures(out: &std::path::Path) -> Result<()> {
+    let paths = GamePaths::locate()?;
+    tracing::info!(root = %paths.root.display(), out = %out.display(), "HD texture export (ENHANCEMENT E41)");
+    let opts = nfs_assets::hdpack::export::ExportOptions { all: true, png: true, ..Default::default() };
+    let s = nfs_assets::hdpack::export::export(&paths, out, &opts, &mut |note, line| match note {
+        nfs_assets::hdpack::export::Note::Info => tracing::info!("{line}"),
+        nfs_assets::hdpack::export::Note::Warning => tracing::warn!("{line}"),
+    })?;
+    tracing::info!(pngs = s.pngs, rows = s.rows, "HD texture export done (ENHANCEMENT E41)");
+    let out = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    diag::notice(&format!(
+        "{} textures written to\n{}\n\nUpscale them 4x, keep the folders and the file names, and put the result in hd_textures/x4 beside the game.",
+        s.pngs,
+        out.display()
+    ));
+    Ok(())
+}
+
+/// The front end's catalogues at start-up (`FeCatalogues` before any profile): the kind-0 car lists in the original's order, the track lists on
+/// the chronicle's first year, and the launch's laps / traffic / cops / direction — the block of `run` that built the menu, moved out whole.
+fn initial_menu(initial_year: i32, unlock_all: bool, catalog: &[nfs_formats::fedata::CarCatalogEntry], track_all: Vec<String>, track_looped: Vec<String>, num_laps: u32, fe: &nfs_formats::fetxt::RaceSettings, backwards: bool, records: &Records) -> FeCatalogues {
+    // `GenericCar.Car`'s own list, `[0x6919EC]`, is rebuilt by `0x4F3E40` (kind-0 records only
+    // — `record+0x1F4 == 0`, 0x4F400E…0x4F4087, `nfs-formats/src/fedata.rs`'s own `kind` field,
+    // "only kind 0 may be listed or raced" — plus the `+0x204` dealer-availability admit rule,
+    // [`dealer_flag_admitted`]) and then sorted by **0x4F0F50** with the comparator **0x4F1D40**:
+    // era `+0x1B0` first, then class `+0x1AC`, then first year `+0x1F8` (signed word), all
+    // three ascending, swapping the instant a later record compares less — not a stable sort
+    // (`era_class_year_sort`, above, is the same exchange walk instruction for instruction;
+    // `career.md` §10.9's "Dealer / garage order" cites the same two addresses for the
+    // dealer/garage list, `App::dealer_cars`, which now shares this same routine). *(Until this
+    // pass: `!c.sim.is_empty()` for the filter — 6 of the 93 sim-bearing records are kind-2 cop
+    // cars with a drivable model (`Cop 930`/`930 German`/`Cop 356B`/`356B German`/`Cop 993
+    // Turbo`, `+/German` pairs plus one more), wrongly admitted; and `cars.sort_by_key(|c|
+    // c.year)`, which is not the original's order past row 0. Then, until this pass: no
+    // `+0x204` test at all, so every kind-0 record showed regardless of `Game.GameType` — see
+    // [`dealer_flag_admitted`]'s doc for the two arms and the live original check that settled
+    // them; `Game.GameType` is 0 (QuickRace) at start-up, `controls.md`:9519.)*
+    let cars = generic_car_list(catalog, 0, unlock_all);
+    // `GenericCar2.Car`'s own list `[0x6919F4]` is a **separate** rebuild, not `cars` again —
+    // see `FeCatalogues::cars2`'s field doc and `FeCatalogues::set_cars2`. Built here for the same chronicle
+    // year `tracks_year` below starts at (`nfs_game::track_list::START_YEAR`).
+    let mut cars2: Vec<_> = catalog.iter().filter(|c| c.kind == 0 && c.year as i32 <= initial_year && (!unlock_all || c.dealer_flag_204 != 3)).cloned().collect();
+    era_class_year_sort(&mut cars2, era_class_year_key);
+    // **`0x4FC730`** ("reset track list") zeroes `zMergedList.Car`'s catalogue-half index —
+    // among the seven `Track<i>` rows, `Knockout.TrackNumber` and `LoopedTrack.Track` it also
+    // resets — and `modes.md` §2 confirms it runs **both** at accessor registration (i.e. from
+    // the very first frame, before any profile) and again on every `SETTYPEQUICKRACE`/
+    // `SETTYPEKNOCKOUT`/`SETTYPEQUICKKNOCKOUT` (`FeCatalogues::reset_track_rows`, ported). So the
+    // catalogue always starts on row 0 — the (flag-filtered, sorted) list's first entry —
+    // unless the player has picked something else.
+    // *(Until 2026-09-29 the no-override default hunted the list for a modern 993 coupe
+    // instead — a leftover convenience from the menu's very first cut, never RE-grounded,
+    // which left every screen reached before a `SETTYPE*` reset — including this port's own
+    // `--fe=QuickRace`/`quickknockout`/`knockout` scripted goldens — opening on a `911
+    // Carrera` where the original opens on the catalogue's first car, `REFERENCE-2026-09-28.md`
+    // "Pass 10", `QuickRace`(a). That fix (`b5f1896e`) landed on the *unfiltered* kind-0 sort's
+    // row 0, `'50 356 1100 Cabriolet` — this pass's `+0x204` filter (see
+    // [`dealer_flag_admitted`]) moves QuickRace's row 0 to `'59 356 A 1600 Super Convertible D`
+    // instead, matching the reference capture's own read of the original's default car, `356 A
+    // Convertible`, which `'50 356 1100 Cabriolet` does not.)*
+    let car_idx = 0;
+    // [`default_paint_colour`]/[`default_paint_row`]: `GenericCar.Colour` does not start on
+    // row 0 of whichever car ends up default — its `FEColourAccessor` ctor (0x4B91F0) reads
+    // `nfs5.car`'s own **record 0** once, at registration, and the row shown for the actual
+    // default car is whichever of *its* rows carries that fixed colour.
+    let default_paint_idx = cars.get(car_idx).map_or(0, |c| default_paint_row(default_paint_colour(&catalog), &c.paint_sets));
+    let mut menu0 = FeCatalogues {
+        mode: nfs_game::config::cfg().nfs_menu_mode
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        // 0x4FBC10 as the `nfs5.trk` loader's tail 0x4FBA67 runs it: before any profile, on
+        // the chronicle year's initial value `[0x5DB764]` = 0x79E and `Game.GameType` 0
+        tracks: track_all,
+        looped: track_looped,
+        tracks_year: initial_year,
+        cars,
+        cars2,
+        track_idx: 0,
+        car_idx,
+        car_garage: false,
+        merged_at_zero: true,
+        car2_idx: 0,
+        ko: Vec::new(),
+        ko_sel: 0,
+        opponents: 4,
+        ko_opponents: 4,
+        damage: true,
+        difficulty: 1,
+        opp_car: env_opp_car(),
+        paint_idx: default_paint_idx,
+        paint_custom: None,
+        laps: num_laps,
+        traffic: env_traffic().unwrap_or(fe.traffic_density as u32),
+        cops: env_cops().unwrap_or(fe.cops),
+        backwards,
+        mirror: false,
+        circuits: records.circuits(),
+        looped_idx: 0,
+        debug: DebugMenuState { knockout_line: "KNOCKOUT   ENTER STARTS A SERIES".into(), row: 0 },
+        font: None,
+    };
+    menu0.fit_ko();
+    menu0
+}
+
 fn run() -> Result<()> {
+    let cli = cli::Cli::from_env();
+    // ENHANCEMENT E41: `--export-textures <dir>`: the originals under their pack names for a player's upscaler, then quit (no window)
+    if let Some(dir) = cli.export_textures.as_deref() {
+        return export_textures(std::path::Path::new(dir));
+    }
     // PLATFORM GLUE: the start-up crash guard (`guard.rs`): a start after a crashed one asks for a plain GPU device
-    guard::begin();
+    // (a headless re-simulation makes no GPU device: nothing for the guard to protect, and a crash of it must not put the next windowed start in safe mode)
+    let headless = cli.headless_resim();
+    if !headless {
+        guard::begin();
+    } else {
+        // nor any sound: the path of a machine with no sound device (`nfs_audio::mixer::no_sound`)
+        nfs_audio::mixer::no_sound();
+        // and no track pixels: they only reach the GPU upload
+        nfs_assets::track::no_textures();
+    }
     let paths = GamePaths::locate()?;
     tracing::info!(root = %paths.root.display(), "located original game data");
     // the Verok patch's `nfs5.ini` (dll 0x100022B0): `Filtering=0` is the renderer's, before it is made
     nfs_renderer::set_point_filter(!paths.nfs5_ini().filtering);
-    let cli = cli::Cli::from_env();
     // the strings every `Registry::load` reads after `fe.txt` (0x4B6698); PLATFORM GLUE: the port's own `--flags` stay out
     nfs_formats::fetxt::set_command_line(cli.options.clone());
     let positional = &cli.positional;
     // `--replay <file>`: play back a recording the port saved (`RE/notes/replay.md` §14.5 — the
     // original's 118 312-byte .rpl is the registry dump of §16, which `--rpl` writes)
+    // `--resim <package>`: an input-exchange race from a server's record (`nfs_game::resim`); its setup is a network replay's
+    let resim = match cli.resim.as_deref() {
+        Some(p) => Some(app::resim::load(&paths, p, cli.resim_out.as_deref())),
+        None => None,
+    };
     let replay_file = cli
         .replay
         .as_ref()
@@ -111,6 +239,9 @@ fn run() -> Result<()> {
                     None
                 })
         });
+    let replay_file = replay_file.or_else(|| {
+        resim.as_ref().map(|r| nfs_game::replay::ReplayFile { setup: r.setup.clone(), final_tick: r.ticks(), stream: Vec::new() })
+    });
     let career_id = cli.career;
     let mission_flag = cli.mission;
     // (`NFS_FE_PLAYGAME` keeps the front end for a scripted run: the race starts from it)
@@ -234,9 +365,7 @@ fn run() -> Result<()> {
         })
         .unwrap_or_else(|| "default".into());
     let sim = CarAssets::load_sim(&paths, &sim_name)?;
-    let sound_set = catalog
-        .iter()
-        .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+    let sound_set = catalog_by_sim(&catalog, &sim_name)
         .map(|c| c.sound_set.clone())
         .unwrap_or_else(|| "sd7a".into());
     let paint = replay_setup
@@ -244,9 +373,7 @@ fn run() -> Result<()> {
         .map(|r| r.paint)
         .or_else(|| career_request.as_ref().map(|r| r.paint))
         .or_else(|| {
-            catalog
-                .iter()
-                .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+            catalog_by_sim(&catalog, &sim_name)
                 .and_then(|c| c.paint_sets.first())
                 .map(|p| p.colours[0])
         })
@@ -266,16 +393,14 @@ fn run() -> Result<()> {
         option >= 1 && !career_request.as_ref().and_then(|r| r.mission.as_ref()).is_some_and(|m| m.index == 0x1D)
     };
     if let Some(r) = &career_request {
-        let family = catalog
-            .iter()
-            .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+        let family = catalog_by_sim(&catalog, &sim_name)
             .map(|c| c.sim_family.clone())
             .unwrap_or_default();
         let owned = career.as_ref().and_then(|cu| cu.pending.as_ref().and_then(|p| p.garage_idx).and_then(|i| cu.career.garage.get(i)));
         if r.parts.is_empty() && owned.is_none() {
             // no garage record and no parts of its own: a fresh `FECar` (0x4EE9A0 stock parts, 0x4EED2D
             // neutral sliders) — same as `load_career_race`'s
-            let stock_ids: Vec<i16> = catalog.iter().find(|c| c.sim.eq_ignore_ascii_case(&sim_name)).map(|c| c.stock_parts.clone()).unwrap_or_default();
+            let stock_ids: Vec<i16> = catalog_by_sim(&catalog, &sim_name).map(|c| c.stock_parts.clone()).unwrap_or_default();
             let table = nfs_formats::career::parse_parts(&nfs_platform::fs::read(paths.fe_data().join("Data").join("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
             nfs_game::career::fold_fresh_car(&mut specs, &stock_ids, &table, &family, cli_automatic);
         } else {
@@ -291,13 +416,11 @@ fn run() -> Result<()> {
     } else {
         // no career request: this CLI/replay invocation's car races on its stock parts
         // (`specs.rs:49`, 0x4EE9A0's unconditional fit at `FECar::init`)
-        let stock_ids: &[i16] = catalog
-            .iter()
-            .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+        let stock_ids: &[i16] = catalog_by_sim(&catalog, &sim_name)
             .map(|c| c.stock_parts.as_slice())
             .unwrap_or_default();
         let parts_table = nfs_formats::career::parse_parts(&nfs_platform::fs::read(paths.fe_data().join("Data").join("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
-        let family = catalog.iter().find(|c| c.sim.eq_ignore_ascii_case(&sim_name)).map(|c| c.sim_family.clone()).unwrap_or_default();
+        let family = catalog_by_sim(&catalog, &sim_name).map(|c| c.sim_family.clone()).unwrap_or_default();
         // the stock parts (0x4EE9A0) and the constructor's neutral sliders (0x4EED2D) through 0x49CB50;
         // `.TRANSMISSION` is the gearbox option (`cli_automatic` above: `Car.Transmission` index >= 1 = automatic)
         let before = (specs.top_speed, specs.final_drive, specs.grip, specs.transfer_div, specs.roll_gain, specs.front_weight);
@@ -318,7 +441,7 @@ fn run() -> Result<()> {
             specs.apply_setup(&c.setup.unwrap_or(nfs_game::career::CAR_SETUP_DEFAULT), automatic);
         } else {
             if replay_setup.is_some() {
-                tracing::info!("replay: no car record in the setup, the car is a fresh catalogue car (APPROXIMATION)");
+                tracing::info!("replay: no car record in the setup, the car is a fresh catalogue car (PORT-DEVIATION D22)");
             }
             if std::env::var_os("NFS_PA_FE0").is_some() {
                 // TEST GLUE `NFS_PA_FE0` (the trace against the original, `app/pa_trace.rs`): the car an
@@ -362,6 +485,8 @@ fn run() -> Result<()> {
     NO_FOCUS.store(scripted, std::sync::atomic::Ordering::Relaxed);
     // diagnostic: `NFS_PLAY_INTRO=1` keeps the start-up movies for a scripted run (see `PLAY_INTRO`)
     PLAY_INTRO.store(std::env::var_os("NFS_PLAY_INTRO").is_some(), std::sync::atomic::Ordering::Relaxed);
+    // TEST GLUE `--perf-bench <frames>` (see `PERF_BENCH`)
+    PERF_BENCH.store(cli.perf_bench.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     // Tooling only, not a game rule: a scripted capture (`--screenshot`, or any other scripted
     // run, which is always `NFS_NO_FOCUS=1` too — the flag `scripted` is set from above) must not
     // let wherever the operator's real mouse happens to rest change a hover state — the golden
@@ -378,17 +503,10 @@ fn run() -> Result<()> {
         // SAFETY: single-threaded start-up, before any screen is loaded
         unsafe { std::env::set_var("NFS_FE_CURSOR", "-1000,-1000") };
     }
-    // Windows / Linux: no activation policy exists; the scripted window is created with
-    // `with_active(false)` (see `resumed`), which is the nearest no-focus behaviour winit offers.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut builder = EventLoop::builder();
-    #[cfg(target_os = "macos")]
-    if scripted {
-        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        builder.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
-    }
-    let event_loop = builder.build()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // The window's SDL video subsystem: a scripted run is a background process (macOS: an accessory, never activated) and
+    // its window is created hidden and never activated (`resume_inner`). `--resim` headless: no video at all (the
+    // server has no display to open one on)
+    let event_loop = if headless { None } else { Some(EventLoop::new(EventLoopOptions { background: scripted }).map_err(|e| anyhow::anyhow!("window initialization: {e}"))?) };
     // `--fe` boots into the original front end instead of the text menu, on the quick-race screen
     // or on the layout named after it (`--fe carcompare`)
     let fe_start = cli.fe.clone();
@@ -405,6 +523,48 @@ fn run() -> Result<()> {
     }
     // the `NFS_*` switches are read once from here on (`nfs_game::config`, F4): pin the snapshot after the two `set_var`s above
     nfs_game::config::init();
+    // ENHANCEMENT framework: the switches — `NFS_ENH` over `enhancements.json`
+    // over the default — and the mode (`NFS_ENH=off` is the hard original: no front-end additions)
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut enh, enh_mode) = nfs_game::enhanced::load();
+    // The browser uses the original graphics pipeline and the shell's render scale.
+    #[cfg(target_arch = "wasm32")]
+    let (mut enh, enh_mode) = (nfs_renderer::Enhancements::ORIGINAL, nfs_game::enhanced::Mode::HardOriginal);
+    // the previous start died = safe mode (`guard::begin`, run at the top: the plain GPU device); here also every enhancement off,
+    // unless an explicit NFS_ENH names a set
+    if guard::safe() && std::env::var_os("NFS_ENH").is_none_or(|v| v.is_empty()) {
+        enh = nfs_renderer::Enhancements::ORIGINAL;
+        let _ = nfs_game::enhanced::auto_pending(); // no GPU-class choice over it
+        tracing::warn!("safe mode: every enhancement off for this start");
+    } else {
+        // (not safe, or NFS_ENH given: the guard's flag no longer decides)
+        if std::env::var_os("NFS_ENH").is_some_and(|v| !v.is_empty()) {
+            guard::clear_safe();
+        }
+    }
+    // ENHANCEMENT E41: the textures' row is available only with a pack beside the game of which at least one image is named by a
+    // texture of the install (the original mode looks for no pack file)
+    if enh_mode == nfs_game::enhanced::Mode::Normal {
+        let state = match nfs_assets::hdpack::HdPack::global(&paths) {
+            None => nfs_renderer::HdTextures::Missing,
+            Some(p) if p.matches_install(&paths) => nfs_renderer::HdTextures::Usable,
+            Some(p) => {
+                tracing::warn!(dir = %p.dir().display(), "HD texture pack: none of its images is named by a texture of the game, the enhanced-textures row stays off (ENHANCEMENT E41)");
+                nfs_renderer::HdTextures::Unmatched
+            }
+        };
+        nfs_renderer::set_hd_textures(state);
+    }
+    nfs_game::enhanced::init(enh_mode);
+    // ENH-VIEW: the last run ended in the original-look view (the `0` key / the panel's «графика» row): start in it, the player's
+    // levels kept for the way back (not in safe mode, which shows the original anyway, and not for an all-off set, which has no view)
+    let enh_stash = (enh_mode == nfs_game::enhanced::Mode::Normal && nfs_game::enhanced::stored_view() && !guard::safe() && enh.any_on()).then_some(enh);
+    if enh_stash.is_some() {
+        enh = nfs_renderer::Enhancements::ORIGINAL;
+        tracing::info!("the original-look view kept from the last run");
+    }
+    nfs_game::enhanced::set_panel_state(enh_stash.unwrap_or(enh)); // ENHANCEMENT ENH-UPSCALER: the options panel's rows follow the player's set
+    tracing::info!(enhancements = %enh.describe(), hard_original = (enh_mode == nfs_game::enhanced::Mode::HardOriginal), "enhanced game");
     let fe_start = if layout_sweep { fe_start.or_else(|| Some("QuickRace".to_string())) } else { fe_start };
     // A plain launch is the original's: main 0x4B6A50 plays the intro movies (0x4DD600, unless
     // NOINTROMOVIES) and enters the front end on `"gamesetup"` (0x4B6C52, `FE_ENTRY`), with the
@@ -424,11 +584,12 @@ fn run() -> Result<()> {
     };
     tracing::info!(cycle = ?camera_cycle, "camera cycle");
     // diagnostic: `NFS_CAMERA=<index into the cycle>` starts on that view instead of the first
-    let camera_mode = std::env::var("NFS_CAMERA")
-        .ok()
+    let camera_mode = nfs_game::config::cfg().nfs_camera
+        .as_str()
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(0);
-    let autotest = cli.autotest;
+    // (a re-simulation runs the frames the record allows: `ticks / 64` seconds of game time, plus a margin)
+    let autotest = cli.autotest.or_else(|| resim.as_ref().map(|r| r.ticks() as f32 / 64.0 + 1.0));
     let follow_road = cli.follow;
     // `--net` without `--opponents` still needs one seat for the other player
     let num_opponents_default = u32::from(cli.net_flag);
@@ -476,7 +637,7 @@ fn run() -> Result<()> {
                     .unwrap_or(false)
         }
     };
-    let records_path = std::env::var_os("NFS5_RECORDS_SAVE")
+    let records_path = nfs_game::config::cfg().nfs5_records_save.as_os_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(Records::default_save_path);
     let records = Records::load(&paths, &records_path);
@@ -489,97 +650,8 @@ fn run() -> Result<()> {
     let initial_year = career.as_ref().map_or(nfs_game::track_list::START_YEAR, |ui| {
         if unlock_all { nfs_game::career::YEAR_TABLE.last().copied().unwrap_or(2000) as i32 } else { ui.career.year as i32 }
     });
-    let (track_all, track_looped) = track_tables.build(initial_year, 0);
-    let menu = if use_menu {
-        // `GenericCar.Car`'s own list, `[0x6919EC]`, is rebuilt by `0x4F3E40` (kind-0 records only
-        // — `record+0x1F4 == 0`, 0x4F400E…0x4F4087, `nfs-formats/src/fedata.rs`'s own `kind` field,
-        // "only kind 0 may be listed or raced" — plus the `+0x204` dealer-availability admit rule,
-        // [`dealer_flag_admitted`]) and then sorted by **0x4F0F50** with the comparator **0x4F1D40**:
-        // era `+0x1B0` first, then class `+0x1AC`, then first year `+0x1F8` (signed word), all
-        // three ascending, swapping the instant a later record compares less — not a stable sort
-        // (`era_class_year_sort`, above, is the same exchange walk instruction for instruction;
-        // `career.md` §10.9's "Dealer / garage order" cites the same two addresses for the
-        // dealer/garage list, `App::dealer_cars`, which now shares this same routine). *(Until this
-        // pass: `!c.sim.is_empty()` for the filter — 6 of the 93 sim-bearing records are kind-2 cop
-        // cars with a drivable model (`Cop 930`/`930 German`/`Cop 356B`/`356B German`/`Cop 993
-        // Turbo`, `+/German` pairs plus one more), wrongly admitted; and `cars.sort_by_key(|c|
-        // c.year)`, which is not the original's order past row 0. Then, until this pass: no
-        // `+0x204` test at all, so every kind-0 record showed regardless of `Game.GameType` — see
-        // [`dealer_flag_admitted`]'s doc for the two arms and the live original check that settled
-        // them; `Game.GameType` is 0 (QuickRace) at start-up, `controls.md`:9519.)*
-        let cars = generic_car_list(&catalog, 0, unlock_all);
-        // `GenericCar2.Car`'s own list `[0x6919F4]` is a **separate** rebuild, not `cars` again —
-        // see `FeCatalogues::cars2`'s field doc and `FeCatalogues::set_cars2`. Built here for the same chronicle
-        // year `tracks_year` below starts at (the loaded profile's, or `START_YEAR`).
-        let mut cars2: Vec<_> = catalog.iter().filter(|c| c.kind == 0 && c.year as i32 <= initial_year && (!unlock_all || c.dealer_flag_204 != 3)).cloned().collect();
-        era_class_year_sort(&mut cars2, era_class_year_key);
-        // **`0x4FC730`** ("reset track list") zeroes `zMergedList.Car`'s catalogue-half index —
-        // among the seven `Track<i>` rows, `Knockout.TrackNumber` and `LoopedTrack.Track` it also
-        // resets — and `modes.md` §2 confirms it runs **both** at accessor registration (i.e. from
-        // the very first frame, before any profile) and again on every `SETTYPEQUICKRACE`/
-        // `SETTYPEKNOCKOUT`/`SETTYPEQUICKKNOCKOUT` (`FeCatalogues::reset_track_rows`, ported). So the
-        // catalogue always starts on row 0 — the (flag-filtered, sorted) list's first entry —
-        // unless the player has picked something else.
-        // *(Until 2026-09-29 the no-override default hunted the list for a modern 993 coupe
-        // instead — a leftover convenience from the menu's very first cut, never RE-grounded,
-        // which left every screen reached before a `SETTYPE*` reset — including this port's own
-        // `--fe=QuickRace`/`quickknockout`/`knockout` scripted goldens — opening on a `911
-        // Carrera` where the original opens on the catalogue's first car, `REFERENCE-2026-09-28.md`
-        // "Pass 10", `QuickRace`(a). That fix (`b5f1896e`) landed on the *unfiltered* kind-0 sort's
-        // row 0, `'50 356 1100 Cabriolet` — this pass's `+0x204` filter (see
-        // [`dealer_flag_admitted`]) moves QuickRace's row 0 to `'59 356 A 1600 Super Convertible D`
-        // instead, matching the reference capture's own read of the original's default car, `356 A
-        // Convertible`, which `'50 356 1100 Cabriolet` does not.)*
-        let car_idx = 0;
-        // [`default_paint_colour`]/[`default_paint_row`]: `GenericCar.Colour` does not start on
-        // row 0 of whichever car ends up default — its `FEColourAccessor` ctor (0x4B91F0) reads
-        // `nfs5.car`'s own **record 0** once, at registration, and the row shown for the actual
-        // default car is whichever of *its* rows carries that fixed colour.
-        let default_paint_idx = cars.get(car_idx).map_or(0, |c| default_paint_row(default_paint_colour(&catalog), &c.paint_sets));
-        let mut menu0 = FeCatalogues {
-            mode: std::env::var("NFS_MENU_MODE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            // 0x4FBC10 as the `nfs5.trk` loader's tail 0x4FBA67 runs it: before any profile, on
-            // the chronicle year's initial value `[0x5DB764]` = 0x79E and `Game.GameType` 0
-            tracks: track_all,
-            looped: track_looped,
-            tracks_year: initial_year,
-            cars,
-            cars2,
-            track_idx: 0,
-            car_idx,
-            car_garage: false,
-            merged_at_zero: true,
-            car2_idx: 0,
-            ko: Vec::new(),
-            ko_sel: 0,
-            opponents: 4,
-            ko_opponents: 4,
-            damage: true,
-            difficulty: 1,
-            opp_car: std::env::var("NFS_OPPCAR")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            paint_idx: default_paint_idx,
-            paint_custom: None,
-            laps: num_laps,
-            traffic: env_traffic().unwrap_or(fe.traffic_density as u32),
-            cops: env_cops().unwrap_or(fe.cops),
-            backwards,
-            mirror: false,
-            circuits: records.circuits(),
-            looped_idx: 0,
-            debug: DebugMenuState { knockout_line: "KNOCKOUT   ENTER STARTS A SERIES".into(), row: 0 },
-            font: None,
-        };
-        menu0.fit_ko();
-        Some(menu0)
-    } else {
-        None
-    };
+    let (track_all, track_looped) = track_tables.build(initial_year, app::menu::all_tracks_glue(0));
+    let menu = use_menu.then(|| initial_menu(initial_year, unlock_all, &catalog, track_all, track_looped, num_laps, &fe, backwards, &records));
     if let (Some(m), Some(c)) = (&menu, career.as_mut()) {
         c.set_mode(m.mode);
     }
@@ -588,7 +660,7 @@ fn run() -> Result<()> {
         let rs = replay_setup.as_ref()?;
         let m = career_ui::MissionStart::from_replay_words(&paths, rs.mission.as_ref()?, rs.scene);
         if m.is_none() {
-            tracing::info!("replay: the recorded mission matches no nfs5.fac record, no mission HUD (APPROXIMATION)");
+            tracing::info!("replay: the recorded mission matches no nfs5.fac record, no mission HUD (PORT-DEVIATION D22)");
         }
         m
     });
@@ -647,7 +719,7 @@ fn run() -> Result<()> {
         audio_settings.front_end_defaults();
     }
     // `FEStrings.loc` / `hud.loc` in the current language (0x4E04F0, 0x41E170)
-    let fe_strings = nfs_game::layout::load_strings(&paths);
+    let fe_strings = if nfs_game::enhanced::enabled() { nfs_game::enhanced::with_extras(nfs_game::layout::load_strings(&paths)) } else { nfs_game::layout::load_strings(&paths) };
     // `Replay_begin` 0x413CF0 copies the whole saved block back over `0x6573E8` (0x413DCF) and
     // restores only the machine-local options after it, so `SKILL`, `COPS` and `DAMAGE` come from
     // the replay. *(Until the audit of 2026-09-26 `--replay` took all three from the registry.)*
@@ -702,7 +774,7 @@ fn run() -> Result<()> {
         // (TEST GLUE `NFS_PA_FE0`: an `fe = 0` race reads `fe.txt`'s `damage` key into `DAMAGE` [0x657A2C])
         damage: match replay_setup.as_ref() {
             Some(r) => r.damage,
-            None if std::env::var_os("NFS_PA_FE0").is_some() => nfs_formats::fetxt::Registry::load(&paths.root).u32("damage", 1) != 0,
+            None if nfs_game::config::cfg().nfs_pa_fe0.is_set() => nfs_formats::fetxt::Registry::load(&paths.root).u32("damage", 1) != 0,
             None => true,
         },
         skill: race_skill,
@@ -730,6 +802,7 @@ fn run() -> Result<()> {
         skill,
         records,
         replay_file,
+        resim,
         replay_setup,
         track_name,
         car_name,
@@ -760,6 +833,9 @@ fn run() -> Result<()> {
         music_lengths,
         audio_settings,
         sound_set,
+        enh,
+        enh_mode,
+        enh_stash,
     });
     // the player's key bindings are `fe.txt`'s `C1_*` lines (`nfs_input::bindings`)
     app.input.bindings = nfs_input::bindings::Bindings::from_registry(|k| app.registry.get(k));
@@ -780,19 +856,19 @@ fn run() -> Result<()> {
     // (`fe_callbacks.rs`, both call `apply_saved_profile`). `--fe=<screen>`, `--layout`,
     // `--career`, `--mission` and every race start never meet the chooser and keep the profile.
     if !(app.fe.menu.is_some() && app.fe.layout_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(app::FE_ENTRY))) {
-        app.apply_saved_profile();
+        app.apply_saved_profile(false);
     }
     // a network race's replay file: its humans, their cars and the traffic (`replay.md` §18.15)
     app.apply_replay_net();
     // every `<Axis>.Min` / `.Max` starts at 0 / 0x80 (0x51E546, 0x51E550), the `.Max` clamped to the
     // range's last index 127 by `SetSelection` 0x4BC240
     app.input.axis_bands = [[0, 127]; 8];
-    #[cfg(not(target_arch = "wasm32"))]
-    event_loop.run_app(&mut app)?;
-    #[cfg(target_arch = "wasm32")]
-    {
-        use winit::platform::web::EventLoopExtWebSys;
-        event_loop.spawn_app(app);
+    match event_loop {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(event_loop) => event_loop.run_app(&mut app)?,
+        #[cfg(target_arch = "wasm32")]
+        Some(event_loop) => event_loop.spawn_app(app),
+        None => app.run_headless(),
     }
     Ok(())
 }

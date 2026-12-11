@@ -42,7 +42,7 @@ impl App {
         if self.cheat_bits & CHEAT_DERBY == 0 {
             return track.to_string();
         }
-        self.quick_knockout = true;
+        self.ko.quick_knockout = true;
         "skidpad".to_string()
     }
 
@@ -69,13 +69,13 @@ impl App {
     /// The tail every launch path ends on: the renderer and the window go to [`App::start_race`] (the clock at 0). The
     /// launch is called from the event loop with both in `self`; without them (a bug elsewhere) it logs and stops
     /// where it used to panic on an `unwrap`.
-    pub(crate) fn hand_over_to_race(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn hand_over_to_race(&mut self, event_loop: &LoopCtl) {
         let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else {
             tracing::error!("race launch without a renderer / window");
             return;
         };
         self.tick = 0;
-        self.start_race(renderer, window, event_loop);
+        self.start_race(renderer, Some(window), event_loop);
     }
 
     /// A test drive, `Game.GameType` 6 / 7 / 8. The car is 0x4EB710's per type — 6 a new
@@ -83,7 +83,7 @@ impl App {
     /// each the record as it stands (0x4EB7A6, 0x4EB85E → 0x4EB727); the race is 0x4FC0B0's for
     /// 6…8 — `Track1.Track`, one lap, forward, **five** traffic cars — with **no** opponents
     /// (0x4ECF00) and no cops.
-    pub(crate) fn start_test_drive(&mut self, game_type: u8, event_loop: &ActiveEventLoop) {
+    pub(crate) fn start_test_drive(&mut self, game_type: u8, event_loop: &LoopCtl) {
         let Some(m) = self.fe.menu.as_ref() else { return };
         // 0x4FC0B0's arms for the two tournament drives (`modes.md` §2): 5 is `prerace.lay`'s
         // `TESTDRIVE` (0x5060D0) on the event `Tournament.RemainingTracks` has selected, and 11 is
@@ -336,7 +336,7 @@ impl App {
     /// Returns whether a race started.
     /// The era finale's launch from `VictoryRoom` (game type 10): the loaned prize car in its
     /// first paint set (0x4EB710), no garage car (`[0x690ADC] = 0`, 0x4EDEAA).
-    fn start_finale_from_layout(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    fn start_finale_from_layout(&mut self, event_loop: &LoopCtl) -> bool {
         // the side state for the launch's save, which `start_finale` makes (0x4D52EA)
         self.sync_save_side_state();
         let Some(cu) = self.career.as_mut() else { return false };
@@ -349,7 +349,7 @@ impl App {
         self.fe_hand_over(game_type::FINALE, event_loop)
     }
 
-    pub(crate) fn start_tournament_from_layout(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn start_tournament_from_layout(&mut self, event_loop: &LoopCtl) -> bool {
         // the side state for the launch's save, which `start_selected_event` makes (0x4D52EA)
         self.sync_save_side_state();
         let Some(cu) = self.career.as_mut() else { return false };
@@ -382,7 +382,7 @@ impl App {
     /// passed** (0x51AEAA) — in `FactoryDriver.Car` (0x4EB710), with 0x4EC040's mission options
     /// (`CareerUi::mission_request`, `load_career_race`). *(Until 2026-10-01 the layout front end
     /// had no type-9 launch: `PLAYGAME` on these screens raced the Quick Race's settings.)*
-    fn start_mission_from_layout(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    fn start_mission_from_layout(&mut self, event_loop: &LoopCtl) -> bool {
         if self.career.is_none() {
             return false;
         }
@@ -404,14 +404,14 @@ impl App {
     /// replay's: the menu kept aside for the way back (`leave_race`, `fe_after_race`), the race's
     /// `FEGAME_TYPE` (`race_game_type`), the layout screen dropped, then [`App::start_race`] on the
     /// window. `false` (nothing started) when the window is not here to take.
-    pub(crate) fn fe_hand_over(&mut self, race_game_type: u8, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn fe_hand_over(&mut self, race_game_type: u8, event_loop: &LoopCtl) -> bool {
         self.fe.menu_template = self.fe.menu.take();
         self.fe.race_game_type = Some(race_game_type);
         self.fe.layout_preview = None;
         self.fe.layout_name = None;
         let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else { return false };
         self.tick = 0;
-        self.start_race(renderer, window, event_loop);
+        self.start_race(renderer, Some(window), event_loop);
         true
     }
 
@@ -425,6 +425,48 @@ impl App {
         if let Some(c) = self.career.as_mut() {
             c.save();
         }
+    }
+
+    /// **The quit saves the profile too** (`savegame.md` "ISS4-CAMSAVE"). The save of 0x4D52EA is
+    /// not the launch's own: it sits in `FEApplication::run` 0x4D3420's tail, after the front-end
+    /// loop 0x4D2DE0 (called at 0x4D5290) returns, and that loop ends for **every** hand-off
+    /// `0x4D56E0(flag)` makes (`[fe+0xD4]` slot 4, `[fe+0xF4] = flag ? 0 : 1`). Every entry
+    /// dispatch of 0x4D3420 jumps to 0x4D5207, and from there to 0x4D52EA the only branch is the
+    /// knockout start (0x4D52CB `Game.GameType == 2`, 0x4DDF00 not running → 0x4DDF30); nothing
+    /// tests `[fe+0xF4]` until the return (0x4D5594 … 0x4D55A0 `mov eax, [eax]`). Main (0x4B6C5B)
+    /// quits on 1 (0x4B6C72 `cmp ebp, 1; je 0x4B6F68`). So `QUIT`'s yes (0x50CC53 → 0x4D56E0(0)),
+    /// `REGISTERUSER` (0x51099F) and the update question's yes (0x4A596C) all write the profile —
+    /// every option screen's state with it — before the program ends. *(The notes had 0x4D52EA as
+    /// "the race launch" only, and the port's quit wrote nothing: an option changed and the game
+    /// quit without a race was lost.)* The empty name (the chooser not answered) writes nothing
+    /// (`CareerUi::name_loaded`, 0x4DEDB9). Only from the front end, once.
+    pub(crate) fn fe_quit_save(&mut self) {
+        if self.fe.quit_saved || self.vehicle.is_some() || self.fe.menu.is_none() {
+            return;
+        }
+        self.fe.quit_saved = true;
+        // 0x4D52CB…0x4D52D9: `Game.GameType` 2 with no series running starts one, quit or not
+        if self.fe.game_type == game_type::KNOCKOUT && !self.ko.knockout.as_ref().is_some_and(|k| k.state.active) {
+            // the draw 0x4E3160 reads `Game.Difficutly`, as at the launch
+            if let Some(m) = self.fe.menu.as_ref() {
+                self.race_skill = m.difficulty.min(2);
+            }
+            self.knockout_start();
+        }
+        tracing::info!("front end: the quit saves the profile (0x4D52EA)");
+        self.launch_save();
+    }
+
+    /// **PLATFORM GLUE** — the host's quits the original did not have (its only way out was the
+    /// menu's `QUIT`, and the start-up movies came before the front end): the window's close
+    /// button, Cmd+Q, the system's termination. While a front-end screen is up they are that
+    /// quit and save as it does ([`Self::fe_quit_save`]); in a race, a replay or the start-up
+    /// movies nothing is written — the launch already saved what the front end had.
+    pub(crate) fn host_quit_save(&mut self) {
+        if self.intro.is_some() || self.fe.layout_preview.is_none() {
+            return;
+        }
+        self.fe_quit_save();
     }
 
     /// **0x4EB470's `SKILL` (0x12) and `DAMAGE` (0x20)**, and the player car's camera list — what
@@ -461,7 +503,7 @@ impl App {
     /// to the players first (0x48BF10, `0xB3`), then the launch goes on as any other, with 0x4B4DA0's
     /// network half (`net_launch_sync`) in front of it. **The order is the original's**: `0xB3`, then
     /// the stream (`0xBC`), then the barrier (`0xBD`).
-    pub(crate) fn fe_start_game(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn fe_start_game(&mut self, event_loop: &LoopCtl) {
         // A browser cannot run the blocking barriers: the host's `0xB3`/`0xBD` rounds need the
         // WebSocket's event loop, so the sequence is advanced from `net_wasm_step` instead. Any
         // network session takes this path — an unestablished one must not fall through to the
@@ -482,7 +524,7 @@ impl App {
         self.start_from_layout(event_loop);
     }
 
-    pub(crate) fn start_from_layout(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn start_from_layout(&mut self, event_loop: &LoopCtl) {
         #[cfg(target_arch = "wasm32")]
         {
             // Gate before any career/series mutation. A network launch has the host's track in
@@ -571,7 +613,7 @@ impl App {
         let track_name = match game_type {
             game_type::KNOCKOUT => {
                 // 0x4D52CB: a series is started unless one is running (0x4DDF00 / 0x4DDF30)
-                if !self.knockout.as_ref().is_some_and(|k| k.state.active) {
+                if !self.ko.knockout.as_ref().is_some_and(|k| k.state.active) {
                     self.knockout_start();
                 }
                 let Some(t) = self.knockout_round() else { return };
@@ -700,6 +742,10 @@ impl App {
             // the same single fold the seat build makes of a record (`start_race`'s `fold_list`): the
             // record's `.PARTINDEX` when it is not the car's stock list, else the stock list itself
             let ids: Vec<i16> = rec.parts().into_iter().map(|p| p as i16).collect();
+            // **TEST GLUE** `NFS_TEST_CHEAT_PARTS=<ids,...>` (tooling, LOBBY-AC3): this machine's OWN car is built from these parts while
+            // the record it sent (and every other machine, and the lobby server, saw) says what `rec` says: a client that lies about
+            // its install, for the server's anti-cheat to catch. Not the original's.
+            let ids: Vec<i16> = nfs_game::config::cfg().nfs_test_cheat_parts.as_str().map_or(ids, |v| v.split(',').filter_map(|p| p.trim().parse::<i16>().ok()).collect());
             if !ids.is_empty() && ids != car.stock_parts {
                 let owned: Vec<&nfs_formats::career::Part> = ids.iter().filter_map(|id| parts_table.iter().find(|p| p.id == *id)).collect();
                 self.specs.apply_parts(&owned, &car.sim_family);
@@ -759,10 +805,15 @@ impl App {
     pub(crate) fn start_race(
         &mut self,
         mut renderer: Renderer,
-        window: Arc<Window>,
-        event_loop: &ActiveEventLoop,
+        window: Option<Arc<Window>>,
+        event_loop: &LoopCtl,
     ) {
-        self.enter_race_mode();
+        // ENHANCEMENT ENH-AUTO: the menu's reference scene is drawn at the menu's window size (`enh_auto.rs`)
+        if self.enh_ref.is_none() {
+            self.enter_race_mode(&mut renderer);
+        }
+        // PORT-DEVIATION D63: the race panel starts closed
+        self.panel_close();
         // the launch dump 0x4B4DA0 (0x4B5179): `[0x657CA0]` = the `Audio.MusicLevel` accessor
         self.snd.registry_music_level = self.snd.audio_settings.music_level;
         // `Replay_startRace` 0x413EA0 + `0x414EB0`: rewind the stream and seed the shared RNG from
@@ -827,25 +878,26 @@ impl App {
         // a new session's timer starts `[0x5E99B8]`, and so `[0x606AC8]`, at 0 (0x4A4752)
         if !race_pass {
             // the session's HUD (0x4B6878 → 0x424460 → `HUD_init` 0x41E170): live, the options'
-            // MAP / REARVIEWMIRRROR, TRANSLUCENCY's box (0x425298), the map's suspend cleared;
-            // a pass keeps them (`HudKeys`)
-            self.hud_keys = HudKeys::new(
+            // MAP / MAPSCALE / REARVIEWMIRRROR, TRANSLUCENCY's box (0x425298), the map's suspend
+            // cleared; a pass keeps them (`HudKeys`)
+            self.hud_state.hud_keys = HudKeys::new(
                 self.choice_index(choice::DISPLAY_MAP).map_or(1, |(i, _)| i),
+                self.choice_index(choice::DISPLAY_MAP_SCALE).map_or(4, |(i, _)| i.min(4)),
                 self.choice_index(choice::DISPLAY_REAR_VIEW).is_some_and(|(i, _)| i != 0),
                 self.choice_index(choice::DISPLAY_TRANSLUCENCY).is_none_or(|(i, _)| i == 0),
             );
-            self.slides.map = (0, 0);
-            self.slides.mirror = (0, 0);
+            self.hud_state.slides.map = (0, 0);
+            self.hud_state.slides.mirror = (0, 0);
             // `HReplay` 0x42C910, built by the same factory (0x424F90 / 0x424FA6)
-            self.replay_bar = nfs_game::replay::BarState::new();
-            self.hud_clock_base = -(self.pause_offset + self.pause_ticks);
+            self.hud_state.replay_bar = nfs_game::replay::BarState::new();
+            self.hud_state.hud_clock_base = -(self.pause_offset + self.pause_ticks);
             // `car+0xB54`, the metres: a session's race init allocates every car afresh and
             // zero-fills it (`Cars_create` 0x411130: `rep stosd` over 0x495 dwords, 0x4111B0…
             // 0x4111B9), and nothing but 0x4170A2 writes it — so they are 0 until the first
             // `tick % 64 == 1` of a new session, and a pass (restart, replay) keeps the last ones
             // (neither `Car_reset` 0x410730 nor the HUD's init 0x424460 touches them). *(Until
             // 2026-09-26 the port showed the last session's until that tick.)*
-            self.hud_metres.clear();
+            self.hud_state.hud_metres.clear();
         }
         // `Cars_resetAll` 0x4110A0 (0x414F12, every pass of the session loop): both race-order
         // arrays `0x5E8B88[]` / `0x5E8BAC[]` back to the registration order `0x5E8B34[]` over
@@ -930,7 +982,7 @@ impl App {
             career_opponent_cars = ?self.career_opponents.as_ref().map(|o| o.iter().map(|o| (o.name.as_str(), o.car.display_name.as_str(), o.grid)).collect::<Vec<_>>()),
             net_seat_grids = ?self.net_launch.seat_grids,
             net_traffic = self.net_launch.traffic.len(),
-            grid = ?self.player_grid_override,
+            grid = ?self.ko.player_grid_override,
             backwards = self.backwards,
             mirror = self.mirror,
             traffic = self.road.traffic_count,
@@ -940,7 +992,7 @@ impl App {
             cops_race = self.road.cops_race,
             damage = self.road.damage_on,
             skill = self.race_skill,
-            quick_knockout = self.quick_knockout,
+            quick_knockout = self.ko.quick_knockout,
             mission = ?self.mission.as_ref().map(|m| m.index),
             skill_test = self.skill.is_some(),
             camera_cycle = ?self.camera_cycle,
@@ -960,6 +1012,8 @@ impl App {
         self.replay.saved = false;
         self.replay.loop_count = 0;
         nfs_game::rng::seed(self.traffic_seed);
+        // PERF (not in the original): the race's mesh pipeline sets are built on the renderer's own thread while the track loads
+        renderer.prewarm_pipelines();
         // 0x4A4A70(0) as the front end hands over (main 0x4B6CCA)
         self.race_loading_frame(&mut renderer, 0);
         // 0x427A60, the race load 0x4B67B0's first call (before its steps 1 and 2): `pic16.fsh` from
@@ -978,6 +1032,9 @@ impl App {
         // the texture pixels are read again for a restart / replay pass (released after the last upload)
         self.track.ensure_textures().expect("track textures");
         let mut world = TrackWorld::upload(&mut renderer, &self.track).expect("track");
+        // ENHANCEMENT E32: the bounce light read (or baked once per track) while the loading screen is up
+        // (not for the menu's ENH-AUTO reference scene: its measurement never draws E32, `enh_auto.rs`)
+        world.gi_prepare(&mut renderer, if self.enh_ref.is_some() { 0 } else { self.enh.level(nfs_renderer::E32) });
         // …and are on the GPU now: the CPU copies (a track's whole mip chains) go
         self.track.release_textures();
         // 0x469065: step 3 inside the track load 0x468FB0, right after `RdrKeys` (0x44FAE0) — the track's
@@ -1006,45 +1063,7 @@ impl App {
         // the car shadow projectors' texture, `[0x6115CC]+0x18C` (`crp-geometry.md` §8)
         renderer.set_projector_texture(world.projector_texture);
         self.car.tiny = self.cheat_bits & CHEAT_TINY != 0;
-        // the driven car's catalogue record gives the stripe and interior colours that go with
-        // the paint (0x443DB0, `car-model.md` §5.0a)
-        let player_paint = nfs_formats::fedata::parse_car_catalog(&nfs_platform::fs::read(self.paths.fe_data().join("Data").join("nfs5.car")).unwrap_or_default())
-            .unwrap_or_default()
-            .iter()
-            .find(|c| c.sim.eq_ignore_ascii_case(&self.sim_name) && c.model.eq_ignore_ascii_case(&self.car.model))
-            .map(|c| Paint::matching(c, self.paint))
-            .unwrap_or(self.paint.into());
-        let player_paint = self.owned_paint.filter(|p| p.exterior == self.paint).unwrap_or(player_paint);
-        // A launch with no front end (`fe = 0`) never runs 0x4EEDA0, so the car's four colours are
-        // the registry's own `car[0].colorconfig` (`.COLORCONFIG` 0x149 → `carinfo+0x218`, the
-        // registry triple 0x4B2FD7…0x4B3013): exterior, stripe 1, stripe 2, **interior** (`+0x224`),
-        // each `0xAARRGGBB` as a signed decimal, and `.STRIPEPACKAGE` (absent: 0). The shipped
-        // fe.txt's `-65536 ×3, -3757195` is a red paint with the interior 0xC6AB75 — the grey-beige
-        // cabin of the original's own frames (`REFERENCE-2026-10-02-SRVF.md`), not the catalogue's
-        // first set's interior the port took (brown).
-        let player_paint = match self.registry.get("car[0].colorconfig").map(|v| v.split(',').filter_map(|x| x.trim().parse::<i64>().ok()).collect::<Vec<_>>()) {
-            Some(cc) if self.fe0 && cc.len() >= 4 => {
-                let rgb = |c: i64| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
-                Paint { exterior: rgb(cc[0]), stripe1: rgb(cc[1]), stripe2: rgb(cc[2]), interior: rgb(cc[3]), package: self.registry.u32("car[0].stripepackage", 0) }
-            }
-            _ => player_paint,
-        };
-        // The HUD reads the same word as the body: the map's blips (0x4333A0 `[[car+0x558]+0x218]`, hud.md
-        // "Audit 2026-09-26") and the opponent list's swatch take `carinfo+0x218`, which in a `fe = 0` launch is
-        // the registry's `car[0].colorconfig` (above), not the catalogue's first set (the port's `self.paint`
-        // default: yellow for the 901 RS 2.7 where the original's blip and body are the fe.txt's red).
-        if self.fe0 && self.registry.get("car[0].colorconfig").is_some() && player_paint.exterior != self.paint {
-            self.paint = player_paint.exterior;
-        }
-        // the plate is `.LICENSE` (0x13C): in a `fe = 0` launch the registry's `car[0].license`, in a
-        // front-end launch the name argument 0x4EEDA0 sends to both (0x4EEDF1 / 0x4EEE7E)
-        let plate = if self.fe0 { self.registry.get("car[0].license").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) } else { None };
-        let mut text = self.page_text(0, plate.as_deref().unwrap_or(&self.player_name), None);
-        // a garage car brings its own race number (the front end's 0x4D1800 from `DecalNum`)
-        if let (Some(n), true) = (self.owned_decal, self.owned_paint.is_some_and(|p| p.exterior == self.paint)) {
-            text.race_number = n as i32;
-        }
-        self.car.page_text = Some(text);
+        let player_paint = self.race_player_paint();
         // `.DRIVER` 0x23D: 0x4EEDA0 draws `rand() & 7` for every car it launches (0x4EEDAC…
         // 0x4EEDE2), in 0x4ECF00's order — the player (0x4EBA4D), the opponents (0x4EBCBF /
         // 0x4EBF06 / 0x4EC3FF / 0x4DE213), the cops one per car (0x4ED174 / 0x4ED25E), then the
@@ -1109,7 +1128,9 @@ impl App {
         }
         let mph = self.choice_index(choice::DISPLAY_SPEED_UNITS).is_some_and(|(i, _)| i != 0);
         self.hud = Hud::load(&mut renderer, &self.paths, self.dials, night, mph);
-        self.wrong_way_blink = (0, 0, true);
+        self.hud_state.wrong_way_blink = (0, 0, true);
+        // the race pointer's place now and no ticks left (0x425281…0x4252A8)
+        self.hud_state.race_pointer.reset(self.fe.cursor);
         if let (Some(h), Some(t)) = (
             self.hud.as_mut(),
             SliceTable::from_crp(&self.track.crp, &self.track.crp_data).ok(),
@@ -1263,11 +1284,10 @@ impl App {
             self.car_rot = Quat::from_mat3(&vehicle.orientation.transpose()).normalize();
             self.prev_car_pos = self.car_pos;
         } else if self.skill.is_none()
-            && let (Some((slice, pos)), Some(t)) = (grid_place, &self.slices)
+            && let (Some((slice, _, off)), Some(t)) = (grid_place, &self.slices)
         {
             vehicle.game_tick = self.tick;
-            let s = &t.slices[slice];
-            vehicle.place_at_slice(&world.collision, &self.specs, nfs_physics::vehicle::SliceFrame { centre: s.centre, forward: s.forward, raw: [s.lateral, s.up, s.forward] }, grid_offset(s, pos), false, false);
+            vehicle.place_at_slice(&world.collision, &self.specs, t.frame(slice, false), off, false, false);
             self.car_pos = vehicle.draw_origin();
             self.prev_car_pos = self.car_pos;
         }
@@ -1278,11 +1298,10 @@ impl App {
         // from the shared word (measured: the stream stands 8 draws past `Rand_seed` at the first
         // `GameTick` of a one-car race, `REFERENCE-2026-10-22-PA-TRACE.md`), so the order counts.
         if let Some(t) = &self.slices {
-            for &(k, sl, p) in &opp_places {
+            for &(k, sl, _, off) in &opp_places {
                 if let Some(o) = self.road.opponents.get_mut(k) {
-                    let s = &t.slices[sl];
                     o.vehicle.game_tick = self.tick;
-                    o.vehicle.place_at_slice(&world.collision, &o.specs, nfs_physics::vehicle::SliceFrame { centre: s.centre, forward: s.forward, raw: [s.lateral, s.up, s.forward] }, grid_offset(s, p), true, false);
+                    o.vehicle.place_at_slice(&world.collision, &o.specs, t.frame(sl, false), off, true, false);
                 }
             }
         }
@@ -1307,7 +1326,10 @@ impl App {
             tr.place_at_race_init(t, &world.collision, &init, self.tick);
         }
         self.vehicle = Some(vehicle);
-        self.ff_arm();
+        // (the menu's ENH-AUTO reference scene never runs a tick: no force feedback, `enh_auto.rs`)
+        if self.enh_ref.is_none() {
+            self.ff_arm();
+        }
         // `Car_init` 0x410C74: the lamp byte `car+0xD87` starts at 3 (the headlights) on a night
         // track, else 0; the headlights' ramp starts clear (`HeadRamp`)
         self.lamp_bits = if self.track.is_night() { 3 } else { 0 };
@@ -1326,6 +1348,58 @@ impl App {
             self.start_damage[i + 1] = nfs_game::career::damage_sum(&o.vehicle.damage);
         }
         self.race_stage_pools(&mut renderer);
+        self.race_stage_finish(renderer, window, world, car, race_pass, event_loop);
+    }
+
+    /// The player's paint (the catalogue record's stripe and interior colours, the garage's own paint, an `fe = 0` launch's registry colours),
+    /// the plate and race number on `self.car.page_text`: the block of `start_race` that precedes the car's model upload, moved out whole.
+    fn race_player_paint(&mut self) -> Paint {
+        // the driven car's catalogue record gives the stripe and interior colours that go with
+        // the paint (0x443DB0, `car-model.md` §5.0a)
+        let player_paint = nfs_formats::fedata::parse_car_catalog(&nfs_platform::fs::read(self.paths.fe_data().join("Data").join("nfs5.car")).unwrap_or_default())
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.sim.eq_ignore_ascii_case(&self.sim_name) && c.model.eq_ignore_ascii_case(&self.car.model))
+            .map(|c| Paint::matching(c, self.paint))
+            .unwrap_or(self.paint.into());
+        let player_paint = self.owned_paint.filter(|p| p.exterior == self.paint).unwrap_or(player_paint);
+        // A launch with no front end (`fe = 0`) never runs 0x4EEDA0, so the car's four colours are
+        // the registry's own `car[0].colorconfig` (`.COLORCONFIG` 0x149 → `carinfo+0x218`, the
+        // registry triple 0x4B2FD7…0x4B3013): exterior, stripe 1, stripe 2, **interior** (`+0x224`),
+        // each `0xAARRGGBB` as a signed decimal, and `.STRIPEPACKAGE` (absent: 0). The shipped
+        // fe.txt's `-65536 ×3, -3757195` is a red paint with the interior 0xC6AB75 — the grey-beige
+        // cabin of the original's own frames (`REFERENCE-2026-10-02-SRVF.md`), not the catalogue's
+        // first set's interior the port took (brown).
+        let player_paint = match self.registry.get("car[0].colorconfig").map(|v| v.split(',').filter_map(|x| x.trim().parse::<i64>().ok()).collect::<Vec<_>>()) {
+            Some(cc) if self.fe0 && cc.len() >= 4 => {
+                let rgb = |c: i64| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+                Paint { exterior: rgb(cc[0]), stripe1: rgb(cc[1]), stripe2: rgb(cc[2]), interior: rgb(cc[3]), package: self.registry.u32("car[0].stripepackage", 0) }
+            }
+            _ => player_paint,
+        };
+        // The HUD reads the same word as the body: the map's blips (0x4333A0 `[[car+0x558]+0x218]`, hud.md
+        // "Audit 2026-09-26") and the opponent list's swatch take `carinfo+0x218`, which in a `fe = 0` launch is
+        // the registry's `car[0].colorconfig` (above), not the catalogue's first set (the port's `self.paint`
+        // default: yellow for the 901 RS 2.7 where the original's blip and body are the fe.txt's red).
+        if self.fe0 && self.registry.get("car[0].colorconfig").is_some() && player_paint.exterior != self.paint {
+            self.paint = player_paint.exterior;
+        }
+        // the plate is `.LICENSE` (0x13C): in a `fe = 0` launch the registry's `car[0].license`, in a
+        // front-end launch the name argument 0x4EEDA0 sends to both (0x4EEDF1 / 0x4EEE7E)
+        let plate = if self.fe0 { self.registry.get("car[0].license").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) } else { None };
+        let mut text = self.page_text(0, plate.as_deref().unwrap_or(&self.player_name), None);
+        // a garage car brings its own race number (the front end's 0x4D1800 from `DecalNum`)
+        if let (Some(n), true) = (self.owned_decal, self.owned_paint.is_some_and(|p| p.exterior == self.paint)) {
+            text.race_number = n as i32;
+        }
+        self.car.page_text = Some(text);
+        player_paint
+    }
+
+    /// Stage "finish" — the end of `start_race`: the weather layer a pass keeps, the skid marks' tree, the trackside cameras, the player's
+    /// model and dash, the damage option on every car, the load barrier, the first scene and the scripted run or still that waits for it
+    /// (moved out whole; nothing follows it in `start_race`).
+    fn race_stage_finish(&mut self, mut renderer: Renderer, window: Option<Arc<Window>>, world: TrackWorld, car: CarModel, race_pass: bool, event_loop: &LoopCtl) {
         // **A pass keeps the weather layer.** The session's track load makes it (0x469092 →
         // 0x458B80 → 0x458C90) and the session's end deletes it (0x4690F0 → 0x458BB0); every pass
         // in between — the race, a restart, the automatic replay — only runs 0x4690A0 from 0x414EB0,
@@ -1335,8 +1409,8 @@ impl App {
         // `+0x85C4` / `+0x85C8` and last view `+0x85CC…+0x85FC`, the drops' plane (the car's `Wndo`
         // once attached), their colours, last eye and flags. *(Until 2026-09-26 every pass made
         // the layer afresh.)*
-        self.weather_kept = if race_pass { self.weather.take() } else { None };
-        self.weather = None;
+        self.ambient.weather_kept = if race_pass { self.ambient.weather.take() } else { None };
+        self.ambient.weather = None;
         // the skid marks' cells (0x479900) are cut from the world's fitted tree (`WTrack+0x10`,
         // `nfs_game::fitted_tree`): its root is the union of the eight box corners every placed item
         // answers (`getBounds`, 0x47B6C6…0x47B89C — the corners moved through the item's matrix
@@ -1424,15 +1498,21 @@ impl App {
         self.net_load_barrier(&mut renderer);
         self.race_loading_frame(&mut renderer, 10);
         self.renderer = Some(renderer);
-        self.window = Some(window);
+        self.window = window;
         self.rebuild_scene();
+        // ENHANCEMENT ENH-AUTO: the first run's enhancement set measured on this scene, the loading screen still up (`enh_auto.rs`)
+        self.enh_auto_measure();
+        // ENHANCEMENT ENH-AUTO: the menu's reference scene ends with its measurement (`enh_auto_reference` tears it down)
+        if self.enh_ref.is_some() {
+            return;
+        }
         // the session loop's barriers and the race frame's `0xC5` round (`net_race_go`)
         self.net_race_go();
         // …and the exchange's own race-frame step (`net_exchange_begin`: the seats are human cars, the state dump)
         self.net_exchange_begin();
-        self.last_frame = Instant::now();
-        self.fps_timer = Instant::now();
-        if let Some(secs) = self.autotest.take()
+        self.pace.last_frame = Instant::now();
+        self.pace.fps_timer = Instant::now();
+        if let Some(secs) = self.glue.autotest.take()
             && self.run_scripted_race(secs, event_loop)
         {
             return;
@@ -1441,7 +1521,7 @@ impl App {
         // automatic replay's pass (started inside that run) does not take it at its first frame
         let results_stop_pass = race_pass && nfs_game::config::cfg().nfs_results_stop.is_set();
         if !results_stop_pass
-            && let Some(path) = self.screenshot.take()
+            && let Some(path) = self.glue.screenshot.take()
         {
             self.take_screenshot(path, event_loop);
         }
@@ -1451,17 +1531,16 @@ impl App {
     /// of a scripted session (`NFS_AUTOTEST_RACES`) — from `NFS_HUD_KEYS_<k>` for race `k`
     /// (1-based) when set, else `NFS_HUD_KEYS` again — so every race of the session is driven alike.
     pub(crate) fn rearm_hud_keys(&mut self) {
-        self.scripted_hud.race_no += 1;
-        let k = self.scripted_hud.race_no + 1;
+        self.hud_state.scripted_hud.race_no += 1;
+        let k = self.hud_state.scripted_hud.race_no + 1;
         // (`NFS_HUD_KEYS_<k>` is a per-race name, read here; the plain `NFS_HUD_KEYS` is the snapshot's)
-        self.hud_key_script = std::env::var(format!("NFS_HUD_KEYS_{k}"))
-            .ok()
+        self.hud_state.hud_key_script = nfs_game::config::env_indexed("NFS_HUD_KEYS_", k)
             .or_else(|| nfs_game::config::cfg().nfs_hud_keys.as_str().map(str::to_owned))
             .map(|s| parse_hud_keys(&s).into())
             .unwrap_or_default();
     }
 
-    pub(crate) fn restart_race(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn restart_race(&mut self, event_loop: &LoopCtl) {
         // The pause menu's restart (command 3, 0x415721) resets the race audio through 0x4AB360
         // (a hard stop), never through the resume 0x4AB200 — there is no shared "paused" flag on
         // the original's side to desync. The port tracks pause/resume with `audio_paused`
@@ -1493,10 +1572,10 @@ impl App {
         self.results_billboard = None;
         let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else { return };
         // `[0x606AC8]` runs on through the pass (`hud_clock_base`)
-        self.hud_clock_base += self.tick as f64;
+        self.hud_state.hud_clock_base += self.tick as f64;
         self.tick = 0;
         self.race_pass = true;
-        self.start_race(renderer, window, event_loop);
+        self.start_race(renderer, Some(window), event_loop);
     }
 }
 

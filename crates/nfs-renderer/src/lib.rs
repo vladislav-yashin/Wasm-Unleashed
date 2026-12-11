@@ -3,7 +3,6 @@
 //! Nothing here knows about CRP/SHPI files; `nfs-assets` converts original data into
 //! [`MeshData`] / [`TextureData`] and this crate uploads and draws them.
 
-
 /// The chosen GPU and graphics API (`"Apple M1 Pro · Metal"`), set once at start-up — for diagnostics and the demo title.
 pub static ADAPTER_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -20,36 +19,80 @@ pub(crate) fn point_filter() -> bool {
     POINT_FILTER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+mod adapt;
+mod ao;
+mod bloom;
 mod camera;
+mod camfx;
+mod classes;
+mod coat;
+// the diagnostics and test switches (the EDR ones inside are macOS-only)
+mod dbg;
+mod dof;
+mod drops;
+mod edr;
+mod enhancements;
 mod front;
+mod gfx;
 mod gpu;
+mod mipgen;
+mod probe;
+mod prof;
+mod present;
+pub use present::{PresentStats, present_mode_name, present_stats};
+mod haze;
+mod lbeam;
+mod shafts;
+mod sharpen;
 #[cfg(not(target_arch = "wasm32"))]
-mod prof;
+mod shader_cache;
 #[cfg(target_arch = "wasm32")]
-#[path = "web_prof.rs"]
-mod prof;
+#[path = "web_shader_cache.rs"]
+mod shader_cache;
+pub use shader_cache::set_shader_cache_dir;
+/// ENHANCEMENT ENH-AUTO: what the mesh pipeline sets did between two reads (`Renderer::auto_pipe_stats`), for the measurement's
+/// per-candidate log: how many times a frame drew an item variant with a stand-in set (its own not built yet), how many sets the
+/// builder thread handed over and their build time on it, the time frames waited for a set or built one themselves, and how many
+/// sets are queued or being built at the read.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AutoPipeStats {
+    pub stand_ins: u32,
+    pub taken: u32,
+    pub built_ms: f32,
+    pub frame_wait_ms: f32,
+    pub pending: usize,
+}
+
+pub use prof::{BenchSample, CpuSpan, LiveStats, cpu_count, cpu_on, cpu_set, cpu_span, cpu_take, live_set, live_stats, timestamps_supported};
+mod smaa;
+mod scene_env;
+mod scene_lights;
+mod solid;
+mod soft;
+mod temporal;
+mod upscale;
+mod wgsl;
 
 pub use camera::Camera;
-pub use front::Renderer;
-pub use gpu::{MaterialId, MeshId, OffscreenSpec, STILL_MAX_PIXELS, TextureId, VIEW_FAR, still_size};
+pub use camfx::MotionPrev;
+pub use dof::{Dof, F_MAX as DOF_F_MAX, F_MIN as DOF_F_MIN};
+pub use drops::Drops;
+pub use haze::{HAZE_LAMPS, Haze, HazeLamp};
+pub use lbeam::{LBeam, LBeams, MAX_LBEAMS};
+pub use scene_env::*;
+pub use scene_lights::*;
+pub use shafts::Shafts;
+pub use enhancements::{E1, E2, E3, E4, E5, E6, E7, E8, E9, E12, E10, E11, E16, E15, E13, E17, E14, E18, E19, E21, E23, E24, E22, E27, E28, E29, E26, E31, E32, E33, E34, E34_TEMPORAL_LEVELS, E35, E36, E37, E38, E39, E40, E41, E42, E43, E44, E47, E48, E49, E50, E51, E52, E53, UP_OFF, UP_METALFX, UP_FSR, upscaler_choices, combo_levels, level_rank, MfxMode, mfx_mode, mfx_scale_index, mfx_scale_count, mfx_level, mfx_switch_mode, fsr_scale_index, fsr_sharpness, msaa_samples_wanted, render_scale, fov_bonus_deg, draw_reach, tonemap_mode, shaft_strength, rain_gain, street_lamp_pool, Cond as EnhancementCond, hd_textures_available, hd_textures, set_hd_textures, HdTextures, DEPENDS as ENHANCEMENT_DEPENDS, Dependency as EnhancementDependency, Blocked as EnhancementBlocked, Enhancements, GpuClass, classify_gpu, LITE_PRESET, AutoChooser as EnhancementAutoChooser, AutoProbe as EnhancementAutoProbe, auto_budget_ms as enhancement_auto_budget_ms, auto_full as enhancement_auto_full, AUTO_STEPS as ENHANCEMENT_AUTO_STEPS, Entry as EnhancementEntry, visible_count as enhancement_visible_count, visible_index as enhancement_visible_index, MAX_LEVELS as MAX_ENHANCEMENT_LEVELS, MAX_SWITCHES as MAX_ENHANCEMENTS, ON_OFF as ENHANCEMENT_ON_OFF, REGISTRY as ENHANCEMENT_REGISTRY, Stored as EnhancementStored, Switch as EnhancementSwitch};
+pub use front::{EnvFace, Renderer};
+pub use mipgen::MipAlpha;
+/// ENHANCEMENT E41: the E2 mip chain generator (levels 1.. of a base image), for the HD textures' own chains
+pub use mipgen::chain as mip_chain;
+pub use mipgen::ALPHA_TEST_REF;
+pub use gpu::{MaterialId, MeshId, OffscreenSpec, ResourceStats, REFL_FACES, REFL_TAN_HALF, STILL_MAX_PIXELS, TextureId, VIEW_FAR, still_size};
 
 use glam::{Mat4, Vec3};
 
-/// CPU-side vertex layout used for uploads.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub normal: [f32; 3],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct MeshData {
-    pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
-}
+pub use nfs_gfxdata::{MeshData, Vertex};
 
 #[derive(Clone, Debug)]
 pub struct TextureData {
@@ -137,6 +180,37 @@ pub struct MaterialDesc {
     /// `POINT` for that draw (`RE/notes/thrash.md` §6d.4). Which of the two happens at `SPECIALFX`
     /// 2 is a runtime pick, [`FakeSortMode`].
     pub false_sort: bool,
+    /// ENHANCEMENT E8: the material's class for the dynamic body reflection ([`Reflect`]);
+    /// [`Reflect::NONE`] = untouched (every material but a car's paint and glass).
+    pub reflect: Reflect,
+}
+
+impl MaterialDesc {
+    /// ENHANCEMENT E8 / E49 (REFL-VIEW): a draw with this material reads the environment cube: a clear-coat class (paint, glass), or
+    /// the specular sphere-map pass (`env_texture`; on the player's car E49's overlay reads the cube there, `shader.wgsl` NEAR-REFL2)
+    pub fn reads_env(&self) -> bool {
+        self.reflect.class != 0 || self.env_texture.is_some() && self.env_mix > 0.0
+    }
+}
+
+/// ENHANCEMENT E8: how a material takes the player's dynamic environment reflection
+/// (`RE/notes/ENHANCEMENTS.md`, E8 class table). `class` 0 = none, 1 = body paint (clear coat),
+/// 2 = glass; `strength` is the material's own reflection strength from the file (`mt+284`, 0.5 on
+/// the paint, 1.0 on the glass — `nfs_formats::crp::Material::reflection`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reflect {
+    pub class: u8,
+    pub strength: f32,
+    /// ENHANCEMENT E16: a cabin material (`CarInt`, `CarIntShd`): its ambient stays the original's scalar
+    pub interior: bool,
+}
+
+impl Reflect {
+    pub const NONE: Reflect = Reflect { class: 0, strength: 0.0, interior: false };
+    /// `class` of a car's body paint (`CarExtEnv`, the clear coat)
+    pub const PAINT: u8 = 1;
+    /// `class` of a car's glass (`CarWindow`)
+    pub const GLASS: u8 = 2;
 }
 
 /// `0x44EC80`'s per-frame pick for a `false_sort` material, read to the instruction 2026-09-27
@@ -173,10 +247,10 @@ pub enum FakeSortMode {
 
 impl MaterialDesc {
     pub fn textured(texture: TextureId) -> Self {
-        Self { texture: Some(texture), alpha_blend: false, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false }
+        Self { texture: Some(texture), alpha_blend: false, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false, reflect: Reflect::NONE }
     }
     pub fn flat() -> Self {
-        Self { texture: None, alpha_blend: false, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false }
+        Self { texture: None, alpha_blend: false, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false, reflect: Reflect::NONE }
     }
 }
 
@@ -211,9 +285,7 @@ pub struct DrawItem {
     /// scene — a car's blob shadow (slots 22 / 23, 0x43B820, ahead of the car's own parts): it is
     /// drawn in the opaque stage, in submission order, still blended and without depth writes, so
     /// the parts drawn after it paint over it whatever its depth bias pulled it to. The port's
-    /// stage split (sky, opaque, blended) is its own; the original draws in queue order. The
-    /// front end's 3-D views set it on every item (rooms, shadows, cars), so they draw in the
-    /// order they are submitted.
+    /// stage split (sky, opaque, blended) is its own; the original draws in queue order.
     pub early: bool,
     /// The draw's own Thrash state 0x18 — a state object's `+0x10` (0x537A60) set per draw, as the
     /// lamp glare's `fistp(b · −20000 · cam[+0xC] / d²)` (0x43D419…0x43D45C) — added to the
@@ -263,11 +335,138 @@ pub struct DrawItem {
     /// **0x443490**, the front end's reflection draw (`car+0x471`, 0x4432E5), puts **0x467F90**
     /// (`3 − cull` on the view) around itself for the same reason (0x4434A2 / 0x4435F0).
     pub mirrored: bool,
+    /// ENHANCEMENT E11: a boost above 1 for the item's bright part in the float scene (the sun's and the
+    /// lens flare's layers); 1 = none. Ignored with E11 or E7 off.
+    pub hdr_boost: f32,
+    /// ENHANCEMENT E9: the sun shadows' roles of a track item, [`CSM_RECEIVE`] | [`CSM_CAST`]: every
+    /// track item takes a car's shadow on its baked colour, scenery (a track article part whose
+    /// material is not drivable ground, an instance prop, a smackable, a breakable's piece) also
+    /// casts. Cars are recognised by their own `R3DLightLayer` (a nonzero light direction) and need
+    /// no flag; effects, the sky and the front end leave it 0. Read only by the renderer.
+    pub csm: u16,
+    /// ENHANCEMENT E12: a blended world sprite that fades out where it meets geometry — the
+    /// distance in metres over which its alpha (colour, for the multiplying blend) goes from 0 at
+    /// the surface behind it to full (`saturate((scene depth − own depth) / soft)`); 0 = a hard
+    /// edge as the original draws it. Read only while E12 is on.
+    pub soft: f32,
+    /// ENHANCEMENT E17: the item is water (a horizontal-water material, `nfs_assets::track::is_water`); read only with E17 on.
+    pub water: bool,
+    /// ENHANCEMENT E18: the kind of a particle draw, [`PARTICLE_SPARK`] / [`PARTICLE_LIT`] / [`PARTICLE_LIT_WORLD`]; 0 = none.
+    /// Read only with E18 and E7 on.
+    pub particle: u8,
+    /// ENHANCEMENT E26: the road's wetness 0..1 at this part's slice (the sky `.bin`'s field 5; an item with
+    /// [`CSM_ROAD`] set). Read only with E26 on and `Scene::rain` set.
+    pub wet: f32,
+    /// ENHANCEMENT E9 (SHADOWFIX): the item only casts a sun shadow — it is not drawn in any pass. The race scene
+    /// appends the roadside scenery the view walk left out (outside the frustum, behind an occluder), so a tree or
+    /// a cliff just past the screen edge keeps its shadow instead of popping it in. Read only by the renderer.
+    pub shadow_only: bool,
+    /// ENHANCEMENT E37 (the temporal upscaler's motion vectors): a stable identity of the item across frames -
+    /// the car and the part of it (a wheel, the body, a lamp quad), a prop - so the previous frame's transform is
+    /// found exactly instead of by the (mesh, material, order) pairing of `temporal.rs`. 0 = none (the pairing).
+    /// Never read by the original's path: only the temporal pass looks at it. See [`assign_motion_ids`].
+    pub motion_id: u32,
+    /// ENHANCEMENT E9 (SHADOW-REAL): a car's `SHAD` patch ([`CSM_CAR_BLOB`]): how covered the car stands, 0..1 ([`cover_weight`] of
+    /// `Scene::cover` at the patch): the patch gives way to the sun's shadow by its own place, not by the camera's. 0 elsewhere. Read
+    /// only by the renderer while E9 draws shadows.
+    pub cover: f32,
+    /// ENHANCEMENT E49: a part of the player's own car: its clear coat reads the environment faces that hold the near cars (the other
+    /// cars read the faces without cars, so none reflects itself). Read only with E49 on.
+    pub near_env: bool,
+}
+
+/// ENHANCEMENT E37: give every item of one object (a car's parts) a [`DrawItem::motion_id`]: a hash of `group` (the
+/// object's own number: the player, an opponent, a traffic / police car), the item's mesh and the count of items of
+/// that mesh before it in `items` (a car's four wheels share one mesh and keep their order). Never 0.
+pub fn assign_motion_ids(items: &mut [DrawItem], group: u32) {
+    for i in 0..items.len() {
+        let mesh = items[i].mesh.0;
+        // (a car has a few dozen items: counting the earlier ones of the mesh allocates nothing)
+        let k = items[..i].iter().filter(|p| p.mesh.0 == mesh).count() as u32;
+        let it = &mut items[i];
+        // FNV-1a over the three numbers
+        let mut h = 0x811C_9DC5u32;
+        for v in [group, it.mesh.0, k] {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+            }
+        }
+        it.motion_id = MOTION_CAR | (h & MOTION_PAYLOAD).max(1);
+    }
+}
+
+/// ENHANCEMENT E37 / ENH-MOTIONID: the top four bits of a [`DrawItem::motion_id`] name the kind of object, the
+/// low 28 its identity inside the kind, so two kinds never collide: [`MOTION_CAR`] (a hash, [`assign_motion_ids`]),
+/// [`MOTION_ITEM`] (an instance item that moves: a smackable's or an animated prop's, exact: its index in the
+/// world's item list), [`MOTION_ARTICLE`] (a `WAnimBundle` article's part, exact: `motion_article`),
+/// [`MOTION_PIECE`] (a breakable's flying piece, exact: `motion_piece`).
+pub const MOTION_CAR: u32 = 1 << 28;
+pub const MOTION_ITEM: u32 = 2 << 28;
+pub const MOTION_ARTICLE: u32 = 3 << 28;
+pub const MOTION_PIECE: u32 = 4 << 28;
+const MOTION_PAYLOAD: u32 = 0x0FFF_FFFF;
+
+/// The id of an instance item (index `k` in the world's item list); 0 (no id) past the 28 bits.
+pub fn motion_item(k: usize) -> u32 {
+    if k as u64 <= MOTION_PAYLOAD as u64 { MOTION_ITEM | k as u32 } else { 0 }
+}
+
+/// The id of part `part` of LOD `lod` of the animated article drawn as entry `g` of the track's article list;
+/// 0 when a number does not fit its field (`g` < 4096, `lod` < 8, `part` < 256).
+pub fn motion_article(g: usize, lod: usize, part: usize) -> u32 {
+    if g < 4096 && lod < 8 && part < 256 { MOTION_ARTICLE | (g as u32) << 11 | (lod as u32) << 8 | part as u32 } else { 0 }
+}
+
+/// The id of the `n`-th item of the pieces of breakable `b` (`b` < 65536, `n` < 4096); 0 when it does not fit.
+pub fn motion_piece(b: usize, n: usize) -> u32 {
+    if b < 65536 && n < 4096 { MOTION_PIECE | (b as u32) << 12 | n as u32 } else { 0 }
+}
+
+/// [`DrawItem::particle`]: a spark streak, drawn far above white so the bloom makes it glow.
+pub const PARTICLE_SPARK: u8 = 1;
+/// [`DrawItem::particle`]: a billboard of smoke / dust / spray, lit by the sun's side and the sun's shadow at its centre
+/// (the item's translation).
+pub const PARTICLE_LIT: u8 = 2;
+/// [`DrawItem::particle`]: world-space triangles of snow, lit and shadowed per fragment.
+pub const PARTICLE_LIT_WORLD: u8 = 3;
+
+/// [`DrawItem::csm`]: the item's colour is darkened where a sun shadow falls on it.
+pub const CSM_RECEIVE: u16 = 1;
+/// [`DrawItem::csm`]: the item casts a sun shadow.
+pub const CSM_CAST: u16 = 2;
+/// [`DrawItem::csm`]: the item is road (surface type 1, tarmac), which the rain (E26) wets.
+pub const CSM_ROAD: u16 = 4;
+/// [`DrawItem::csm`] ENHANCEMENT ENH-FE3D: a front-end room's own piece (floor, walls, platform). It receives the car's
+/// shadow like the track does and never casts one (its own `R3DLightLayer` would otherwise make it a car).
+pub const CSM_ROOM: u16 = 8;
+/// [`DrawItem::csm`] ENHANCEMENT E9: the car's own `SHAD` ground patch (0x43B820). Where the sun's shadow map draws the
+/// car's shadow (a frame with cascades, in the open) it fades out with the cover gate, as the `sh80` blob does —
+/// otherwise the car has two shadows (2026-10-03). Inert without E9.
+pub const CSM_CAR_BLOB: u16 = 16;
+/// [`DrawItem::csm`] ENHANCEMENT ENH-DBLSH: a track's `sh80` ground-shadow decal (`S_Normal` / `S_UVAnimate`, depth
+/// biased) with a sun-shadow caster standing over it. Where the sun's shadow map draws that object's shadow the
+/// decal fades out with the cover gate (as the car's `sh80` blob does); otherwise two shadows lie on the ground.
+pub const CSM_DECAL: u16 = 32;
+/// [`DrawItem::csm`] ENHANCEMENT E26: a skid-mark strip (`SKDP`) on a track with a wet stretch; `wet` is its wetness. On wet
+/// tarmac the rubber shows lighter and glossy (the tyre wiped the water film). Read only with E26 on and `Scene::rain` set.
+pub const CSM_SKID: u16 = 64;
+
+impl Default for DrawItem {
+    /// The plain opaque item `new` starts from (mesh and material 0, the identity transform).
+    fn default() -> Self {
+        Self { mesh: MeshId::default(), material: MaterialId::default(), transform: Mat4::IDENTITY, light: [1.0; 3], alpha: 1.0, uv_offset: [0.0; 2], layer_light: None, headlit: false, uv_lit: false, shadow: None, early: false, depth_bias: 0, alpha_test: false, alpha_ref: 10, sky: None, main_view_only: false, sky_pass: false, fog_w: 0.0, fakesort_near: false, overlay: false, mirrored: false, csm: 0, soft: 0.0, hdr_boost: 1.0, water: false, particle: 0, wet: 0.0, shadow_only: false, motion_id: 0, cover: 0.0, near_env: false }
+    }
 }
 
 impl DrawItem {
     pub fn new(mesh: MeshId, material: MaterialId, transform: Mat4) -> Self {
-        Self { mesh, material, transform, light: [1.0; 3], alpha: 1.0, uv_offset: [0.0; 2], layer_light: None, headlit: false, uv_lit: false, shadow: None, early: false, depth_bias: 0, alpha_test: false, alpha_ref: 10, sky: None, main_view_only: false, sky_pass: false, fog_w: 0.0, fakesort_near: false, overlay: false, mirrored: false }
+        Self { mesh, material, transform, ..Self::default() }
+    }
+
+    /// A car's part: its `R3DLightLayer` has a direction (the shadow maps' "car" caster / receiver; the track's lit items have
+    /// none).
+    pub(crate) fn car_lit(&self) -> bool {
+        self.layer_light.is_some_and(|l| l.direction != [0.0; 3])
     }
 }
 
@@ -283,35 +482,7 @@ pub fn depth_bias_offset(b: i32) -> f32 {
     b as f32 / 32768.0
 }
 
-/// The view depth whose screen z is that of `z` with the bias `b` added — what the offset of
-/// [`depth_bias_offset`] amounts to in metres for the view's `near` / `far`:
-/// `sz(z') = sz(z) + b · 2^-15` with `sz(z) = far/(far − near) · (1 − near / z)`, so
-/// `1/z' = 1/z − b · 2^-15 · (far − near) / (far · near)`. `None` where the biased screen z reaches
-/// `far / (far − near)` (no finite depth has it) or falls to 0 or below (in front of the near plane).
-pub fn biased_view_depth(z: f64, b: i32, near: f64, far: f64) -> Option<f64> {
-    let a = far / (far - near);
-    let sz = a * (1.0 - near / z) + b as f64 / 32768.0;
-    if sz <= 0.0 || sz >= a {
-        return None;
-    }
-    Some(near / (1.0 - sz / a))
-}
-
-/// The `+0xC` list's flush, farthest first (`0x466660`'s walk of the tree the original builds with
-/// `0x466A90`, `RE/RENDERING.md` "The view's lists"): each entry keyed by its own `round(d²)` /
-/// `round(v)` (a `fistp`-rounded, unsigned-compared `u32` — `RE/notes/thrash.md` §6d.6, 0x466ad3's
-/// `jbe`/`ja`, never signed), sorted descending, **ties kept in the order they were given here** —
-/// the original's tree inserts an equal key to the right, so it keeps its queueing order
-/// (0x466933 / 0x466AD3, and `Vec::sort_by_key`'s own stability). One list holds every kind's
-/// entries in the original — the track's flag-1 / flag-4 parts, the cars and the skid marks
-/// (`RE/notes/thrash.md` §6d.6) — so the caller merges them into one `Vec` before calling this,
-/// rather than sorting each kind's block on its own.
-pub fn farthest_first(mut items: Vec<(u32, DrawItem)>) -> Vec<DrawItem> {
-    items.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
-    items.into_iter().map(|(_, i)| i).collect()
-}
-
-/// The entries of `items` in the order [`farthest_first`] (`descending`) or an ascending stable sort
+/// The entries of `items` in the order [`farthest_first_into`] (`descending`) or an ascending stable sort
 /// by key gives, as `(key, index)` pairs in `order` (cleared first) — the fat items are not moved.
 /// The index breaks every tie, so equal keys keep the order they were given in, as a stable sort
 /// does (`sort_unstable` on the pairs is therefore the same order); a descending key is sorted as
@@ -322,8 +493,16 @@ pub fn sort_order(items: &[(u32, DrawItem)], descending: bool, order: &mut Vec<(
     order.sort_unstable();
 }
 
-/// [`farthest_first`] without consuming or moving the items: `items` stays as it was, the run is
-/// appended to `out`, and `order` is the scratch the sort uses.
+/// The `+0xC` list's flush, farthest first (`0x466660`'s walk of the tree the original builds with
+/// `0x466A90`, `RE/RENDERING.md` "The view's lists"): each entry keyed by its own `round(d²)` /
+/// `round(v)` (a `fistp`-rounded, unsigned-compared `u32` — `RE/notes/thrash.md` §6d.6, 0x466ad3's
+/// `jbe`/`ja`, never signed), sorted descending, **ties kept in the order they were given here** —
+/// the original's tree inserts an equal key to the right, so it keeps its queueing order
+/// (0x466933 / 0x466AD3, and a stable sort's own stability). One list holds every kind's
+/// entries in the original — the track's flag-1 / flag-4 parts, the cars and the skid marks
+/// (`RE/notes/thrash.md` §6d.6) — so the caller merges them into one list before calling this,
+/// rather than sorting each kind's block on its own. The items are not consumed or moved: `items` stays as it was, the run
+/// is appended to `out`, and `order` is the scratch the sort uses.
 pub fn farthest_first_into(items: &[(u32, DrawItem)], order: &mut Vec<(u32, u32)>, out: &mut Vec<DrawItem>) {
     sort_order(items, true, order);
     out.extend(order.iter().map(|&(_, i)| items[i as usize].1));
@@ -333,10 +512,72 @@ pub fn farthest_first_into(items: &[(u32, DrawItem)], order: &mut Vec<(u32, u32)
 mod tests {
     use super::*;
 
+    /// The view depth whose screen z is that of `z` with the bias `b` added — what the offset of
+    /// [`depth_bias_offset`] amounts to in metres for the view's `near` / `far`:
+    /// `sz(z') = sz(z) + b · 2^-15` with `sz(z) = far/(far − near) · (1 − near / z)`, so
+    /// `1/z' = 1/z − b · 2^-15 · (far − near) / (far · near)`. `None` where the biased screen z reaches
+    /// `far / (far − near)` (no finite depth has it) or falls to 0 or below (in front of the near plane).
+    fn biased_view_depth(z: f64, b: i32, near: f64, far: f64) -> Option<f64> {
+        let a = far / (far - near);
+        let sz = a * (1.0 - near / z) + b as f64 / 32768.0;
+        if sz <= 0.0 || sz >= a {
+            return None;
+        }
+        Some(near / (1.0 - sz / a))
+    }
+
+    /// The reference of [`farthest_first_into`]: a stable descending sort by key, consuming the items.
+    fn farthest_first(mut items: Vec<(u32, DrawItem)>) -> Vec<DrawItem> {
+        items.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+        items.into_iter().map(|(_, i)| i).collect()
+    }
+
     fn item(n: u32) -> DrawItem {
         // `mesh`/`material` carry no data of their own here — only `depth_bias` distinguishes
         // one item from another once the key is stripped off
         DrawItem { depth_bias: n as i32, ..DrawItem::new(MeshId::default(), MaterialId::default(), Mat4::IDENTITY) }
+    }
+
+    /// ENHANCEMENT E9 (SHADOW-REAL): the CPU cover weight is the shader's `cover_at`: whole inside a run, ramping at its end face,
+    /// nothing beside, above the ceiling or below the road.
+    #[test]
+    fn cover_weight_follows_the_box_and_its_ramp() {
+        let b = CoverBox { centre: Vec3::ZERO, forward: Vec3::Z, lateral: Vec3::X, up: Vec3::Y, half_len: 6.0, half_nom: 3.0, half_wid: 8.0, ceil: 6.5, w_back: 2.0, w_front: 0.0 };
+        let boxes = [b];
+        assert_eq!(cover_weight(&boxes, Vec3::new(0.0, 1.0, -3.0)), 1.0);
+        assert!((cover_weight(&boxes, Vec3::new(0.0, 1.0, 1.5)) - 0.5).abs() < 1e-5);
+        assert_eq!(cover_weight(&boxes, Vec3::new(0.0, 1.0, 3.0)), 0.0);
+        assert_eq!(cover_weight(&boxes, Vec3::new(9.0, 1.0, -3.0)), 0.0);
+        assert_eq!(cover_weight(&boxes, Vec3::new(0.0, 7.0, -3.0)), 0.0);
+        assert_eq!(cover_weight(&boxes, Vec3::new(0.0, -2.5, -3.0)), 0.0);
+        assert_eq!(cover_weight(&[], Vec3::ZERO), 0.0);
+    }
+
+    /// ENHANCEMENT E9 (FOREST-E9PERF): a covered box's corners are the corners of the volume `weight` tests (a sheared box too),
+    /// and a box is handed to the shader only while some of it can be in the view and it covers anything.
+    #[test]
+    fn cover_box_corners_and_view_cull() {
+        let up = Vec3::new(0.0, 1.0, 0.3).normalize();
+        let b = CoverBox { centre: Vec3::new(1.0, 2.0, 3.0), forward: Vec3::Z, lateral: Vec3::X, up, half_len: 6.0, half_nom: 3.0, half_wid: 8.0, ceil: 6.5, w_back: 2.0, w_front: 2.0 };
+        for c in b.corners().unwrap() {
+            let r = c - b.centre;
+            assert!((r.dot(b.forward).abs() - b.half_len).abs() < 1e-4);
+            assert!((r.dot(b.lateral).abs() - b.half_wid).abs() < 1e-4);
+            let h = r.dot(b.up);
+            assert!((h - COVER_FLOOR).abs() < 1e-4 || (h - b.ceil).abs() < 1e-4);
+            // just inside each corner, the box covers
+            assert_eq!(b.weight(b.centre + r * 0.999), 1.0);
+        }
+        let cam = |at: Vec3| crate::camera::Camera { position: Vec3::new(1.0, 4.0, -30.0), target: at, up: Vec3::Y, fov_y_radians: 1.0, near: 0.1, far: 5000.0 }.view_projection(1.6);
+        assert!(b.may_cover_view(cam(b.centre), 10.0));
+        assert!(!b.may_cover_view(cam(Vec3::new(1.0, 4.0, -60.0)), 10.0));
+        // (27 m behind the eye: within a 30 m slack it is kept)
+        assert!(b.may_cover_view(cam(Vec3::new(1.0, 4.0, -60.0)), 30.0));
+        assert!(!b.may_cover_view(cam(Vec3::new(200.0, 4.0, -30.0)), 10.0));
+        let none = CoverBox { w_back: -1.0, w_front: -0.5, ..b };
+        assert!(!none.may_cover_view(cam(b.centre), 10.0));
+        let flat = CoverBox { up: Vec3::Z, ..b };
+        assert!(flat.corners().is_none() && flat.may_cover_view(cam(Vec3::new(1.0, 4.0, -60.0)), 10.0));
     }
 
     #[test]
@@ -522,6 +763,9 @@ pub enum SpriteCompare {
 pub struct Scene {
     pub items: Vec<DrawItem>,
     pub sprites: Vec<Sprite>,
+    /// ENHANCEMENT E53: the sprites are a front-end screen's (its layouts, text and art), which E53 draws at the window's pixels;
+    /// false for the race's HUD, the loading pictures and every other 2D draw (they keep the original's sample at any level)
+    pub fe_screen: bool,
     pub clear_color: [f64; 4],
     pub sun_direction: Vec3,
     pub ambient: f32,
@@ -534,6 +778,9 @@ pub struct Scene {
     /// the vertex light takes lamp 0 or 1 (0x453177…0x4531BC), so with lamp 0 broken and lamp 1
     /// whole the beam still lights the road but the `HEAD` decal is not drawn.
     pub headlight_decal: bool,
+    /// ENHANCEMENT E24: how strongly the headlight projector and the `HEAD` decal count, 0..1; 1 = the original
+    /// (always, but while a car's lamps fade in or out at a tunnel mouth). Read with the projector lit.
+    pub headlight_gain: f32,
     /// World into the nearest lit police car's spinning beacon frame — the second projector on the
     /// same path (0x452A50, `RE/notes/lighting.md` §5).
     pub beacon: Option<Mat4>,
@@ -545,7 +792,77 @@ pub struct Scene {
     pub sky_fog: Option<Fog>,
     /// The lens flare's frame read-backs for this frame ([`LensProbe`]), if any.
     pub lens_probe: Option<LensProbe>,
+    /// ENHANCEMENT E9 / E50 / E51: the lights this view's shadow cascades may be drawn for (none: the mirror, the environment
+    /// faces, a front-end view without a car). The renderer draws one of them a frame ([`ShadowLights`]).
+    pub shadows: ShadowLights,
+    /// ENHANCEMENT E17: the sky the water items reflect and the sun that glints on them (the main race
+    /// view and its mirror; `None` = no water reflection, the environment faces and the front end). Read only with E17 on.
+    pub water: Option<WaterEnv>,
+    /// ENHANCEMENT E8: the weight of the dynamic body reflection in this scene (0 = none: the
+    /// original). Only the race's main view sets it; the front end's 3-D views and the mirror stay 0.
+    pub refl: f32,
+    /// ENHANCEMENT E14: this scene takes the corner shading (the race's main view only; the front
+    /// end, the mirror and the environment faces stay `false`). Read only with E14 on.
+    pub ao: bool,
+    /// ENHANCEMENT E21: this scene's float image feeds the eye adaptation (the race's main view only). Read only with E21 and E7 on.
+    pub eye: bool,
+    /// ENHANCEMENT E13: the sun's screen point for the light shafts of the main race view (read only
+    /// with E13 and E7 on); `None` = none (the front end, night, a sunless track, the sun behind the eye)
+    pub shafts: Option<Shafts>,
+    /// ENHANCEMENT E15: the lit lamps of this view as spotlights (none = the original's frame). Read
+    /// only with E15 on.
+    pub spots: Spots,
+    /// ENHANCEMENT E27: the previous frame of the race's main view, for the motion blur (`None` = none: the
+    /// front end, the mirror, the first frame, a cut). Read only with E27 and E7 on.
+    pub motion: Option<MotionPrev>,
+    /// ENHANCEMENT E23: the street lamps of this view as point lights (none = the original's frame).
+    /// Read only with E23 on.
+    pub lamps: Lamps,
+    /// ENHANCEMENT E26: the rain's look of this view (the main race view and its mirror of a track whose wetness is
+    /// nonzero somewhere; `None` = dry track, the front end, the environment faces). Read only with E26 on.
+    pub rain: Option<RainEnv>,
+    /// ENHANCEMENTS E7 / E31: the lens of the photo mode (PORT-DEVIATION D46; its depth of field is an extra of the float
+    /// scene, E7) or of a replay (E31) (`None` = none). Read only with the float scene (E7).
+    pub dof: Option<Dof>,
+    /// ENHANCEMENT E36: the air of the main race view for the haze and the visible headlight beams (`None` = none: the front
+    /// end, the mirror, a clear dry open road). Read only with E36 and E7 on.
+    pub haze: Option<Haze>,
+    /// ENHANCEMENT E40: the windscreen's glass of the driver view of a rainy track (`None` = none: every other view, the
+    /// mirror, a dry track, under cover). Read only with E40 and E7 on.
+    pub drops: Option<Drops>,
+    /// ENHANCEMENT E43: the near cars' poses for the soft contact shadow on the road under them (empty = none: the front end,
+    /// the mirror, the environment faces, E43 off). Read only with E43 on.
+    pub contacts: Contacts,
+    /// ENHANCEMENT E51 (CARSH-FADE): the near cars whose share of the sun is measured on the shadow map (level 1 «где светит
+    /// солнце»: a car's own ungated shadow fades as a whole where the car stands in the scenery's broad shade; empty = none: the
+    /// mirror, the front end, other levels). Filled whatever E43 is (that list stands in for the blob patch). Read only with E51
+    /// at level 1.
+    pub sun_cars: SunCars,
+    /// ENHANCEMENT E9 (ENH-TUNPOOL): the covered stretches of the road (tunnels, galleries) as boxes along the slices, the whole
+    /// track's, shared; the renderer sends the nearest ones to the shader, which skips E9's sun-shadow darkening of the
+    /// track's baked colour for a fragment inside one (the baked colour there has no sun in it already).
+    pub cover: std::sync::Arc<Vec<CoverBox>>,
+    /// ENHANCEMENT E44: the lighthouse beam(s) of the main race view as soft volumetric light (`None` = none: every other view, E44
+    /// or E7 off, a track without one, none within the view's reach). Read only with E44 and E7 on.
+    pub lbeam: Option<LBeams>,
+    /// ENHANCEMENT E49 (NEAR-REFL3 / NEAR-REFL4): what the sky parts of the player's sphere-map overlay (`R3DSpecularTextureLayer`,
+    /// `SPC2` / `SPC3`, one day sky for every track) show. Read only with E49 on.
+    pub near_sky: NearSky,
 }
+
+/// ENHANCEMENT E49: the sky parts of the player's sphere-map overlay ([`Scene::near_sky`]; `globals.near.x` 1 / 2 / 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NearSky {
+    /// the original's painted sky (NEAR-REFL2: only the geometry parts are live)
+    #[default]
+    Original,
+    /// NEAR-REFL3, a night track (`nfs_assets::track::TrackAssets::is_night`): the live sky, its strength scaled by its brightness
+    Night,
+    /// NEAR-REFL4, a day / dusk track: the live sky's hue at the painted texel's strength and luminance
+    Hue,
+}
+
+pub(crate) const LENS_SCREEN: [f32; 2] = [640.0, 480.0];
 
 /// The sun's lens flare reads a 4 × 4 block of the frame at the sun's screen point
 /// (`THRASH_readrect`, 0x460525 and 0x4603FF; `RE/notes/lighting.md` §7): once right after the sky
@@ -600,8 +917,6 @@ pub struct Fog {
 }
 
 impl Scene {
-    /// A copy with the same items and view state but no sprites — what an offscreen 3-D pass
-    /// (`Renderer::render_offscreen`, which draws none) needs, without cloning the 2-D list.
     /// Copy this scene into `dst`, keeping `dst`'s allocations (the render thread's hand-off).
     pub fn copy_into(&self, dst: &mut Scene) {
         let (mut items, mut sprites) = (std::mem::take(&mut dst.items), std::mem::take(&mut dst.sprites));
@@ -609,49 +924,24 @@ impl Scene {
         items.extend_from_slice(&self.items);
         sprites.clear();
         sprites.extend_from_slice(&self.sprites);
-        *dst = Self { items, sprites, ..*self };
+        *dst = Self { items, sprites, cover: self.cover.clone(), ..*self };
     }
 
+    /// A copy with the same items and view state but no sprites — what an offscreen 3-D pass
+    /// (`Renderer::render_offscreen`, which draws none) needs, without cloning the 2-D list.
     pub fn clone_without_sprites(&self) -> Self {
-        Self { items: self.items.clone(), sprites: Vec::new(), ..*self }
+        Self { items: self.items.clone(), sprites: Vec::new(), cover: self.cover.clone(), ..*self }
     }
 
     /// This scene's view state with `items` as its items and no sprites: [`Self::clone_without_sprites`]
     /// without copying the items, for a caller that lays the offscreen pass's items out itself.
     pub fn clone_header(&self, items: Vec<DrawItem>) -> Self {
-        Self { items, sprites: Vec::new(), ..*self }
+        Self { items, sprites: Vec::new(), cover: self.cover.clone(), ..*self }
     }
 }
 
 impl Default for Scene {
     fn default() -> Self {
-        Self { items: Vec::new(), sprites: Vec::new(), clear_color: [0.35, 0.55, 0.85, 1.0], sun_direction: Vec3::new(0.4, 1.0, 0.3).normalize(), ambient: 0.35, mirror: false, headlight: None, headlight_decal: false, beacon: None, fog: None, sky_fog: None, lens_probe: None }
-    }
-}
-
-impl MeshData {
-    /// Simple checker-grid ground plane used by the M1 smoke test.
-    pub fn grid(half: f32, step: f32) -> Self {
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        let n = ((2.0 * half) / step) as i32;
-        for iz in 0..n {
-            for ix in 0..n {
-                let x0 = -half + ix as f32 * step;
-                let z0 = -half + iz as f32 * step;
-                let shade = if (ix + iz) % 2 == 0 { 0.55 } else { 0.35 };
-                let base = vertices.len() as u32;
-                for (dx, dz) in [(0.0, 0.0), (step, 0.0), (step, step), (0.0, step)] {
-                    vertices.push(Vertex {
-                        position: [x0 + dx, 0.0, z0 + dz],
-                        normal: [0.0, 1.0, 0.0],
-                        uv: [dx / step, dz / step],
-                        color: [shade, shade, shade, 1.0],
-                    });
-                }
-                indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
-            }
-        }
-        Self { vertices, indices }
+        Self { items: Vec::new(), sprites: Vec::new(), fe_screen: false, clear_color: [0.35, 0.55, 0.85, 1.0], sun_direction: Vec3::new(0.4, 1.0, 0.3).normalize(), ambient: 0.35, mirror: false, headlight: None, headlight_decal: false, headlight_gain: 1.0, beacon: None, fog: None, sky_fog: None, lens_probe: None, refl: 0.0, shadows: ShadowLights::NONE, water: None, spots: Spots::default(), lamps: Lamps::default(), shafts: None, ao: false, eye: false, motion: None, rain: None, dof: None, haze: None, drops: None, contacts: Contacts::default(), sun_cars: SunCars::default(), cover: Default::default(), lbeam: None, near_sky: NearSky::Original }
     }
 }

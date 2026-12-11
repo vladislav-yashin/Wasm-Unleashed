@@ -7,5 +7,9 @@ description = "Parsers for Need for Speed: Porsche Unleashed data formats"
 
 [dependencies]
 nfs-platform.workspace = true
+nfs-math.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+nfs-devdata.workspace = true

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// What the drop-down hands a car row's painter besides the row (`LayoutScreen::car_row`): the row
+/// box, the text colour and the hover bar.
+pub(super) struct CarRowPaint {
+    pub(super) r: FeRect,
+    pub(super) text: [f32; 4],
+    pub(super) bar: Option<[f32; 4]>,
+}
+
 impl LayoutScreen {
     pub(super) fn drop_down(&self, out: &mut Vec<Sprite>, aspect: f32, e: &nfs_formats::lay::Element, i: usize, x: f32, y: f32, tint: impl Fn([u8; 4]) -> [f32; 4]) {
         let Some((rows, _)) = self.lists.get(&i) else { return };
@@ -12,7 +20,7 @@ impl LayoutScreen {
         let max_h = self.attr_num(e, "selectionboxmaxheight").unwrap_or(160.0) as f32;
         let width = self.attr_num(e, "width").unwrap_or(0.0) as f32;
         let height = self.attr_num(e, "height").unwrap_or(0.0) as f32;
-        let full: f32 = rows.iter().map(|r| r.height()).sum();
+        let full: f32 = rows.iter().map(|r| r.height()).sum::<f32>() + self.drop_down_pad(e);
         // `refreshRows` 0x4C53F3: the rows' height, clamped, and the scrollbar that clamping raises
         let (rows_h, scrolls) = if full >= max_h { (max_h, true) } else { (full, false) };
         // **The panel is `data.selectionboxwidth` wide when that is wider than the widget**, and
@@ -99,11 +107,26 @@ impl LayoutScreen {
         // rather than the pointer, is `FeListBox`'s "selected row" arm (`[+0x1DD]`, §4.42),
         // which never fires for a `ComboBoxSlider` (`[+0x1DD]==0`) and so never reaches these
         // rows in the original either way. COVERAGE §14.31.
-        let opponent_car_hover = self
-            .attr(e, "accessor")
-            .is_some_and(|a| a.starts_with("OpponentCar.Car"))
-            .then(|| self.pointer.unwrap_or(self.cursor))
-            .flatten();
+        let is_opponent = self.attr(e, "accessor").is_some_and(|a| a.starts_with("OpponentCar.Car"));
+        // **The hovered row, every combo's.** `NFS5.ComboBoxSlider`'s slot 8 (vtable 0x5B5C24) is `FeListBox`'s
+        // mouse move 0x4C6F60 and the colour box's 0x4C4830 ends in it (0x4C4948), and 0x4C674C…0x4C6772 runs for both:
+        // `[+0x1E8]` for the bar, 0x4D87D0 (white) for the text. `ComboBoxSlider.ctr` has no
+        // `highlightcolorhover`, so the bar is the code's default dark red. A heading band is extra height
+        // on the car's row below it (§4.144, `selectable_index`), so the bar lands on that car's row
+        // (0x4F5F2E, 14 tall). The row stays lit on the way to the list's scrollbar (0x4C6F00, §4.154).
+        let hover_row = self.pointer.unwrap_or(self.cursor).and_then(|(cx, cy)| self.combo_row_at(cx, cy)).filter(|(c, _)| *c == i).map(|(_, n)| n);
+        let hover_row = match (hover_row, self.combo_scroll, self.combo_hover.get()) {
+            (Some(n), ..) => {
+                self.combo_hover.set(Some((i, n)));
+                Some(n)
+            }
+            (None, Some((c, _, _)), Some((h, n))) if c == i && h == i => Some(n),
+            _ => {
+                self.combo_hover.set(None);
+                None
+            }
+        };
+        let hover_row = hover_row.and_then(|n| (n..rows.len()).find(|&k| !matches!(rows[k], ListRow::Header(..) | ListRow::GroupHeading(_))));
         let mut acc = 0.0f32;
         let mut ry = py;
         let first = self.scroll.get(&i).copied().unwrap_or(0);
@@ -112,8 +135,11 @@ impl LayoutScreen {
                 break;
             }
             acc += row.height();
-            if opponent_car_hover.is_some_and(|(cx, cy)| self.combo_row_at(cx, cy) == Some((i, n))) {
-                out.push(self.quad(aspect, px, ry, rect_w, row.height(), tint([0xBC, 0x00, 0x00, 0xFF])));
+            // the row's box in a combo is one pixel in on each side (0x4C68B8…0x4C68E5: `w - 2`, `x + 1`)
+            let hovered_row = hover_row == Some(n);
+            // (a car row's painter lays its bar under its own headings, `car_row`)
+            if hovered_row && !matches!(row, ListRow::Car(_)) {
+                out.push(self.quad(aspect, px + 1.0, ry, rect_w - 2.0, row.height(), tint([0xBC, 0x00, 0x00, 0xFF])));
             }
             // No "selected row" bar and no white text here: that arm of the shared row draw
             // (0x4C677C, §4.42) is gated on `[this+0x1DD]`, which `FeComboBox::FeComboBox`
@@ -121,7 +147,8 @@ impl LayoutScreen {
             // `NFS5.ComboBoxSlider` (0x4C4CA7) and `NFS5.ColorBox` (0x4C38A3) — the only widgets
             // whose open list comes through here (`draw_combo`). A list box's own selected row
             // is `draw_list_box`'s. COVERAGE §14.34 (history: `game-history.md` §34.8).
-            let fg = tint(text_c);
+            // white when hovered, except `FEOpponentCarAccessor`'s five rows: their text is a literal black (0x4F58A0)
+            let fg = if hovered_row && !is_opponent { tint([0xFF, 0xFF, 0xFF, 0xFF]) } else { tint(text_c) };
             match row {
                 ListRow::Text(t) => self.text(out, aspect, f, t, px + 3.0, ry + 2.0, 0.0, 0, fg),
                 // 0x4C688F hands the row draw an inset of 3.0 (§4.171)
@@ -147,11 +174,64 @@ impl LayoutScreen {
                     let bevel_h = if matches!(row, ListRow::GroupHeading(_)) { 12.0 } else { PART_HEADER_H };
                     self.bevel_heading(out, aspect, FeRect::new(px, bevel_y, rect_w, bevel_h), 2.0);
                 }
+                ListRow::Car(c) => {
+                    let bar = hovered_row.then(|| tint([0xBC, 0x00, 0x00, 0xFF]));
+                    let paint = CarRowPaint { r: FeRect::new(px + 1.0, ry, rect_w - 2.0, row.height()), text: fg, bar };
+                    self.car_row(out, aspect, f, c, paint, &tint);
+                }
                 ListRow::Columns(_) | ListRow::Racer(..) => {}
             }
             ry += row.height();
         }
         self.overlay_mask.set(Some((stencil, inside, out.len())));
+    }
+
+    /// A car accessor's row painter — `FEOwnedCarAccessor` slot 43 **0x4F5D10** /
+    /// `FEGenericCarAccessor` slot 45 **0x4F3510**, with `FEMergedCarListAccessor`'s slot 15
+    /// **0x4F4AD0** band in front ([`CarRow`] has the layout). `r` is the row box the drop-down
+    /// hands slot 15 (`x + 1`, `w − 2`, 0x4C68B8…0x4C68E5); `text` the row's text colour, `bar`
+    /// the hover bar (0 — nothing — on any other row).
+    pub(super) fn car_row(&self, out: &mut Vec<Sprite>, aspect: f32, f: &BitmapFont, c: &CarRow, paint: CarRowPaint, tint: &impl Fn([u8; 4]) -> [f32; 4]) {
+        let CarRowPaint { r, text, bar } = paint;
+        const INSET: f32 = 3.0; // 0x4C688F
+        let FeRect { x, w, .. } = r;
+        let mut y = r.y;
+        let black = tint([0, 0, 0, 0xFF]);
+        let white = tint([0xFF, 0xFF, 0xFF, 0xFF]);
+        // the band and the headings: 0x4D9280(x, y, w, 1.0) and (x, y + 13, w, −1.0) — the
+        // second rule is the pixel row above y + 13 —, the name at (x + w/2, y + 2) centred,
+        // black (0x4D87E0), in the accessor's own font (`%sUnivers7b.ffn`, 0x4F2F5F / 0x4F5AB1;
+        // the merged list's "Univers7b", 0x4F45E2), and 0x521400(x, y + 1, w, 12.0, fade, 2)
+        let hf = self.fonts.get("univers7b.ffn").unwrap_or(f);
+        for t in c.banner.iter().chain(c.headings.iter()) {
+            out.push(self.quad(aspect, x, y, w, 1.0, black));
+            out.push(self.quad(aspect, x, y + CarRow::HEADING_STEP - 1.0, w, 1.0, black));
+            self.text(out, aspect, hf, t, x, y + 2.0, w, 1, black);
+            self.bevel_heading(out, aspect, FeRect::new(x, y + 1.0, w, 12.0), 2.0);
+            y += CarRow::HEADING_STEP;
+        }
+        // the bar, 14 tall (0x4F5F2E / 0x4F372E)
+        if let Some(b) = bar {
+            out.push(self.quad(aspect, x, y, w, LIST_ROW_H, b));
+        }
+        let ty = y + 2.0;
+        // the owned car's swatch: 0x4D9280(x + inset, y + 2, 10, 10, 0x4D87F0(FECar+0x674, fade))
+        // and its black outline 0x4D9200 (0x4F5F57…0x4F5F94)
+        if let CarRowKind::Owned { swatch } = c.kind {
+            let (sx, sw) = (x + INSET, 10.0);
+            out.push(self.quad(aspect, sx, ty, sw, sw, tint(swatch)));
+            for (bx, by, bw, bh) in [(sx, ty, sw, 1.0), (sx, ty + sw - 1.0, sw, 1.0), (sx, ty, 1.0, sw), (sx + sw - 1.0, ty, 1.0, sw)] {
+                out.push(self.quad(aspect, bx, by, bw, bh, black));
+            }
+        }
+        let (year_x, sep_x) = c.columns(INSET);
+        // the year, white (0x4D87D0), left-aligned (0x4DA530, align 0)
+        self.text(out, aspect, f, &c.year, x + year_x, ty, 0.0, 0, white);
+        // the column rule, black: 14 tall, 16 when it joins the next row, 100 past the last
+        let rule_h = if c.rule_tail { 100.0 } else if c.rule_joins { 16.0 } else { LIST_ROW_H };
+        out.push(self.quad(aspect, x + sep_x, y, 1.0, rule_h, black));
+        // the name, past the rule, in the row's text colour
+        self.text(out, aspect, f, &c.name, x + INSET + sep_x, ty, 0.0, 0, text);
     }
 
     /// `FEColourAccessor`'s row draw **0x4B9390**, the part after the row's bar: a colour row is a
@@ -358,6 +438,14 @@ impl LayoutScreen {
         Some(picker_rects(x, y, x + w, y + h))
     }
 
+    /// The open editor's "ok" and "cancel" buttons' centres, in design coordinates (the pad's way out of the
+    /// editor, PORT-DEVIATION D54: it cannot drag the wheel, but it can take the colour as it is or leave).
+    pub fn picker_button_centres(&self) -> Option<((f32, f32), (f32, f32))> {
+        let r = self.picker_geometry()?;
+        let c = |(l, t, r, b): (f32, f32, f32, f32)| ((l + r) * 0.5, (t + b) * 0.5);
+        Some((c(r[rect::E_LEFT]), c(r[rect::E_RIGHT])))
+    }
+
     /// Where the pointer is in the open picker, `[this+0x218]` — 5 when it is nowhere in it.
     pub fn picker_region(&self) -> u32 {
         match (self.picker_geometry(), self.cursor) {
@@ -435,6 +523,20 @@ impl LayoutScreen {
             _ => {}
         }
         false
+    }
+
+    /// **PORT-DEVIATION D54 (PAD-SLIDERS)**: the pad's move in the open editor, by the units the pointer's drag would
+    /// cover: `dh` along rect C (the hue, left to right), `ds` up it (the saturation), `dl` along rect A (the luminance),
+    /// each in fractions of the rect and kept within 0…1 as the pointer's edges keep them; then the press's own tail
+    /// (`commit_well`). Answers whether the editor is up.
+    pub fn picker_step(&mut self, dh: f32, ds: f32, dl: f32) -> bool {
+        if self.picker_geometry().is_none() {
+            return false;
+        }
+        let (h, s, l) = self.picker.hsl;
+        self.picker.hsl = ((h + dh).clamp(0.0, 1.0), (s + ds).clamp(0.0, 1.0), (l + dl).clamp(0.0, 1.0));
+        self.commit_well();
+        true
     }
 
     /// The tail every press and move runs: pack the three floats and write the selected well

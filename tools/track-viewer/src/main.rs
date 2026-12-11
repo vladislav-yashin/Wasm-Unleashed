@@ -15,11 +15,11 @@ use nfs_renderer::{Camera, DrawItem, MaterialDesc, MeshData, Renderer, Scene, Te
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use nfs_window::ApplicationHandler;
+use nfs_window::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use nfs_window::{ActiveEventLoop, EventLoop, EventLoopOptions};
+use nfs_window::keyboard::{KeyCode, PhysicalKey};
+use nfs_window::window::{Window, WindowId};
 
 fn summarise(t: &TrackAssets) -> Result<()> {
     println!("track {}", t.name);
@@ -105,7 +105,7 @@ impl Viewer {
                 let tex = m.and_then(|m| tex_ids.get(&m.texture_name()));
                 if tex.is_none() { missing += 1; }
                 let alpha = tex.map(|t| t.1).unwrap_or(false) && m.map(|m| m.render_method != "Opaque").unwrap_or(true);
-                r.create_material(MaterialDesc { texture: tex.map(|t| t.0), alpha_blend: alpha, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false })
+                r.create_material(MaterialDesc { texture: tex.map(|t| t.0), alpha_blend: alpha, cull_back: true, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false, reflect: nfs_renderer::Reflect::NONE })
             })
         };
         for art in &geometry.world {
@@ -151,7 +151,7 @@ impl Viewer {
             "scene built"
         );
         let grid = r.upload_mesh(&MeshData::grid(50.0, 5.0));
-        let mat = r.create_material(MaterialDesc { texture: None, alpha_blend: false, cull_back: false, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false });
+        let mat = r.create_material(MaterialDesc { texture: None, alpha_blend: false, cull_back: false, depth_test: true, env_texture: None, env_mix: 0.0, env_variant: 0, sky_map: false, blend_pair: 0, clamp: [false; 2], lod_bias: 0.0, device_states: false, view_cull: false, depth_bias: 0, false_sort: false, reflect: nfs_renderer::Reflect::NONE });
         self.scene.items.push(DrawItem::new(grid, mat, Mat4::from_translation(Vec3::new(start.x, start.y - 0.5, start.z))));
         self.camera.position = start + Vec3::new(0.0, 3.0, 12.0);
         self.camera.target = start;
@@ -189,7 +189,7 @@ impl ApplicationHandler for Viewer {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title(format!("track-viewer — {}", self.track.name)).with_inner_size(winit::dpi::LogicalSize::new(1280, 800));
+        let attrs = Window::default_attributes().with_title(format!("track-viewer — {}", self.track.name)).with_inner_size(nfs_window::dpi::LogicalSize::new(1280, 800));
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.renderer = Some(Renderer::new(window.clone()).expect("renderer"));
         self.window = Some(window);
@@ -277,8 +277,7 @@ fn main() -> Result<()> {
         (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
     };
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned()).map(|p| (p, vec_arg("--eye"), vec_arg("--at")));
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    let event_loop = EventLoop::new(EventLoopOptions::default())?;
     let mut viewer = Viewer {
         track,
         screenshot,

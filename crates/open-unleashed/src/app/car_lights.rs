@@ -2,6 +2,15 @@
 
 use crate::*;
 
+/// The keys of [`App::tunnel_lamps`]' holders (one covered-stretch value each): the cars use 0 (the player), 1 + i, 0x100 + i and
+/// 0x200 + i (`CarSlot::id`); the camera-side effects take the keys below, outside those ranges.
+pub(crate) mod cover_key {
+    /// E36's haze: the camera's covered value
+    pub(crate) const HAZE: u32 = 0x400;
+    /// E40's drops: the camera's covered value
+    pub(crate) const DROPS: u32 = 0x500;
+}
+
 impl App {
     /// Which lamp slots are lit and how brightly, 0x439360 for a racing car: 0 / 1 the headlights
     /// (`car+0xD87 & 1`, this port's night flag); 2 / 3 the brake lamps by the effective brake
@@ -68,6 +77,55 @@ impl App {
         s
     }
 
+    /// ENHANCEMENT E24: the render-side "lit by the tunnel" value of one car, 0..1, or 0 with the switch off, on a night
+    /// track (its lamps are lit already, and a player who put them out keeps that) or outside a covered stretch
+    /// (`TrackWorld::in_tunnel`, the original's bit 15 of the road's overhead flags, the one the tunnel reverb reads).
+    /// It rises over [`TUNNEL_LAMP_IN`] ms after the car's position is covered and falls over [`TUNNEL_LAMP_OUT`] ms
+    /// after it leaves; `now_ms` is the lamp clock of the draw, so the value is the same for the mirror's pass and
+    /// the first call of a car snaps to its target (a still taken in a tunnel has its lamps lit). Render-side only:
+    /// the car's lamp byte (`car+0xD87`, `lamp_bits`), the lights key, the replay and the net messages are not read
+    /// or written here, the value only widens the slots [`Self::lamp_slots_tunnel`] hands the glare / beam / spot draws.
+    pub(crate) fn tunnel_lit(&self, key: u32, pos: Vec3, now_ms: f64) -> f32 {
+        if !self.enh.is_on(nfs_renderer::E24) || self.track.is_night() {
+            return 0.0;
+        }
+        self.tunnel_cover(key, pos, now_ms)
+    }
+
+    /// Whether `pos` is inside a covered stretch (`TrackWorld::in_tunnel`, the road's overhead-flags bit 15).
+    pub(crate) fn covered_at(&self, pos: Vec3) -> bool {
+        self.world.as_ref().is_some_and(|w| w.in_tunnel(pos))
+    }
+
+    /// The held-and-ramped covered value (0..1) of the holder `key` ([`cover_key`]) at `pos`, in [`Self::tunnel_lamps`]
+    /// (E24's ramp: the first call of a key snaps to its target).
+    pub(crate) fn tunnel_cover(&self, key: u32, pos: Vec3, now_ms: f64) -> f32 {
+        self.ambient.tunnel_lamps.borrow_mut().value_held(key, self.covered_at(pos), now_ms)
+    }
+
+    /// [`Self::tunnel_cover`] through a smoothstep, so a ramp neither starts nor stops with a jump (the haze, the drops).
+    pub(crate) fn tunnel_cover_smooth(&self, key: u32, pos: Vec3, now_ms: f64) -> f32 {
+        nfs_math::smooth01(self.tunnel_cover(key, pos, now_ms))
+    }
+
+    /// ENHANCEMENT E24: [`Self::lamp_slots`] with the tunnel's lit value `f` (0..1, [`Self::tunnel_lit`]) laid over: a
+    /// slot the car's own state leaves dark but its headlights-on state would light (the headlights, the tail
+    /// glow, the combined lamps) is lit at `f` times that intensity; what the car's own state lights is as it was.
+    /// `f == 0` is exactly `lamp_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lamp_slots_tunnel(f: f32, headlights: bool, fade: f32, brake: bool, reverse: bool, signals: (bool, bool, bool), damage: Option<&[f32; 10]>) -> [(bool, f32); 14] {
+        let mut s = Self::lamp_slots(headlights, fade, brake, reverse, signals, damage);
+        if f > 0.0 && !headlights {
+            let on = Self::lamp_slots(true, 1.0, brake, reverse, signals, damage);
+            for (a, b) in s.iter_mut().zip(on) {
+                if !a.0 && b.0 {
+                    *a = (true, b.1 * f);
+                }
+            }
+        }
+        s
+    }
+
     /// Which lamp slots a **front-end car** lights: the lamp function 0x439360 sends the front end
     /// (`[0x65B928]` set, 0x43936E `jne 0x439800`) to its own arm, which lights slots 0 and 1 at
     /// `[0x5B359C]` 0.8, 2 and 3 and 0xA and 0xB at `[0x5B35A4]` 0.6, 8 at `[0x5B35A0]` 0 and 9 at
@@ -110,7 +168,7 @@ impl App {
     /// `CARG`, `SPIK` and `GLNT` of `Render/common.fsh` for the glares (blend pair 1, additive,
     /// 0x43CF5B), when no race has loaded them yet — the front end draws the same effect pass.
     pub(crate) fn fe_load_lamp_sprites(&mut self) {
-        if self.glare_draw.is_some() {
+        if self.draws.glare_draw.is_some() {
             return;
         }
         let Some(renderer) = self.renderer.as_mut() else { return };
@@ -138,8 +196,8 @@ impl App {
             });
             Some((mesh, material))
         };
-        self.glare_draw = sprite("CARG");
-        self.glare_star = [sprite("SPIK"), sprite("GLNT")];
+        self.draws.glare_draw = sprite("CARG");
+        self.draws.glare_star = [sprite("SPIK"), sprite("GLNT")];
     }
 
     /// The car's effect pass `R3DCarLOD` slot 3, **0x43D800** (vtable 0x5B36AC), which the car draw
@@ -193,20 +251,23 @@ impl App {
     /// the race's weather word, 0x43DA88), and the view's planes are the front end's.
     pub(crate) fn lamp_draws_in(&self, model: &CarModel, (pos, rot): (Vec3, Quat), ground: f32, slots: [(bool, f32); 14], front_end: bool, out: &mut Vec<LampDraw>) {
         out.clear();
-        let Some((mesh, material)) = self.glare_draw else {
+        let Some((mesh, material)) = self.draws.glare_draw else {
             return;
         };
         let view = (self.camera.target - self.camera.position).normalize_or_zero();
         // the reflection's inputs, once per car: the sky manager's track B field 5 at the camera's
         // slice (0x45D000 on `[0x627E48]`, whose `+0x50` is that slice), the camera's row `+0xE8`
         // (its right, 0x451DF9) and `[0x61BCBC]`, the road under the eye (`eye_road_height`)
-        let lap = self.slices.as_ref().map_or(0, |t| t.slices.len() as i32);
-        let wet = match (self.track.sky_bin.as_ref(), self.cam_slice) {
-            (Some(b), Some(s)) if !front_end => b.sample_track_b(5, s as i32, lap),
-            _ => 0.0,
-        };
+        let wet = if front_end { 0.0 } else { self.camera_wet() };
         let right = view.cross(self.camera.up).normalize_or_zero();
         let eye_ground = self.eye_road_height();
+        // ENHANCEMENT E26 (AUTOBAHN-LAMPS): on a wet stretch every car is also a box that can hide another light's streak
+        let streaks = wet > 0.05 && self.enh.is_on(nfs_renderer::E26);
+        let car = streaks.then(|| {
+            let mut cars = self.ambient.rain.cars.borrow_mut();
+            cars.push(super::rain::CarBox { pos, rot, min: model.bbox_min, max: model.bbox_max });
+            cars.len() - 1
+        });
         // `cam[+0xC]` = `far · near / (far − near)` of the view's planes (0x467247…0x467261)
         let (far, z_near) = if front_end { (super::fe_room::FE_FAR, super::fe_room::FE_NEAR) } else { (self.view_far, self.camera.near) };
         let k = far * z_near / (far - z_near);
@@ -242,6 +303,14 @@ impl App {
                 let alpha = (((b * 255.0) as i32) & 0xFF) as f32 / 255.0;
                 let c = l.colour[0];
                 let tint = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0];
+                // ENHANCEMENT E26: a lit lamp near wet road is also a light the road shows a streak of (render only).
+                // AUTOBAHN-LAMPS: with a car lamp's own reach (a headlight's, else a tail / brake / reverse lamp's) and its
+                // car, which does not hide its own lamps
+                if streaks {
+                    let s = b.min(1.0) * 1.3;
+                    let reach = if l.night { super::rain::HEADLIGHT_REACH } else { super::rain::TAIL_LIGHT_REACH };
+                    self.ambient.rain.lamps.borrow_mut().push(super::rain::RainLight { pos: world, colour: [tint[0] * s, tint[1] * s, tint[2] * s], reach, car });
+                }
                 // a billboard: the corners are the lamp's centre plus the camera's two rows `+0xF4` /
                 // `+0xE8` times the 2-D corner offsets (0x43D301…0x43D399), so the quad faces the
                 // camera — the half-axes taken into that plane stand for the offsets' rotation and scale
@@ -260,7 +329,7 @@ impl App {
                 // `GLNT` for kind 4, `SPIK` for the others, none for the front end's kind 10 — in
                 // `L+0x44`, under the same bias
                 if l.kind != 10
-                    && let Some((m2, mat2)) = self.glare_star[usize::from(l.kind == 4)]
+                    && let Some((m2, mat2)) = self.draws.glare_star[usize::from(l.kind == 4)]
                 {
                     let c = l.colour[1];
                     let tint = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0];
@@ -296,8 +365,55 @@ impl App {
                     v[2 * k + 1].position = far.into();
                     v[2 * k + 1].color = [rgb[0], rgb[1], rgb[2], 0.0];
                 }
-                out.push(LampDraw::Beam(v));
+                out.push(LampDraw::Beam(v, world));
             }
+        }
+    }
+
+    /// ENHANCEMENT E15 (ENH-CONES): the original's translucent beam strip (0x43D4F0, alpha 16 / 255 at the lamp, 0 at its
+    /// far ring) fades out where E15's own light takes its place: a lamp with a spot this frame (`lit`: every lit lamp
+    /// with its intensity, `over_limit`: the lamps the spot limit left out, which keep the original's cone so no car
+    /// goes dark) gets `alpha * (1 - k)`, `k` the lamp's ramp (up over 350 ms, down over 700 ms, so a lamp crossing the
+    /// limit never pops) times the spot's own intensity (a pop-up car's lamps ramp in). The glare sprites are not touched.
+    pub(crate) fn fade_cones(&mut self, log: &mut Vec<BeamLog>, lit: &[(Vec3, f32)], over_limit: &[Vec3], now_ms: f64) {
+        for b in log.drain(..) {
+            let spot = lit.iter().find(|(p, _)| *p == b.lamp).map_or(0.0, |&(_, i)| i.clamp(0.0, 1.0));
+            let ramp = self.cone_fade.borrow_mut().value(b.key, spot > 0.0 && !over_limit.contains(&b.lamp), now_ms);
+            let k = ramp * spot;
+            if k <= 0.0 {
+                continue;
+            }
+            let mut v = b.verts;
+            for x in &mut v {
+                x.color[3] *= 1.0 - k;
+            }
+            if let Some(r) = self.renderer.as_mut() {
+                r.write_mesh_vertices(b.mesh, &v);
+            }
+        }
+    }
+
+    /// ENHANCEMENT E15: the lit headlights of a car as spotlights (`nfs_renderer::Spots`). Each lamp of the
+    /// model's `CARG` list with the night-beam flag (`L+0x4F`, the headlights, slots 0 / 1) whose slot is lit
+    /// gives its centre through its article's frame (the same `lamp_frames` the glare and the beam use) and the
+    /// beam's forward axis `rot * bf * +Z` (0x43D4F0's far ring pushes along it), tipped [`SPOT_PITCH_DEG`]
+    /// down about the car's right axis so the lower edge of the cone meets the road a few metres ahead.
+    /// `gain` is how dark the place is (night or tunnel 1, open day road less).
+    pub(crate) fn spot_lamps(model: &CarModel, pos: Vec3, rot: Quat, slots: &[(bool, f32); 14], gain: f32, out: &mut Vec<nfs_renderer::SpotLamp>) {
+        let (sin, cos) = SPOT_PITCH_DEG.to_radians().sin_cos();
+        for l in &model.lights {
+            let Some(&(true, intensity)) = slots.get(l.slot as usize) else { continue };
+            if !l.night {
+                continue;
+            }
+            let (gf, bf) = model.lamp_frames(l);
+            let world = pos + rot * gf.transform_point3(l.position);
+            let fwd = (rot * bf.transform_vector3(Vec3::Z)).normalize_or_zero();
+            if fwd == Vec3::ZERO {
+                continue;
+            }
+            let dir = (fwd * cos - (rot * Vec3::Y) * sin).normalize_or_zero();
+            out.push(nfs_renderer::SpotLamp { pos: world, dir, intensity: intensity * gain });
         }
     }
 
@@ -350,8 +466,10 @@ impl App {
         pools: &LampPools,
         used: &mut [usize; 2],
         draws: &mut Vec<LampDraw>,
+        mut cones: Option<(&mut Vec<BeamLog>, u32)>,
     ) {
         let mut renderer = renderer;
+        let mut n_beams = 0;
         for d in draws.drain(..) {
             match d {
                 LampDraw::Glare(item) => items.push(item),
@@ -363,10 +481,14 @@ impl App {
                     // 0x45200F, ← 10 at 0x452083) and the pass's depth writes off
                     items.push(nfs_renderer::DrawItem { layer_light: Some(unlit([1.0; 3])), depth_bias, ..nfs_renderer::DrawItem::new(mesh, mat, Mat4::IDENTITY) });
                 }
-                LampDraw::Beam(v) => {
+                LampDraw::Beam(v, lamp) => {
                     let (Some(r), Some(mat), Some(&mesh)) = (renderer.as_deref_mut(), pools.beam_material, pools.beam.get(used[0])) else { continue };
                     used[0] += 1;
                     r.write_mesh_vertices(mesh, &v);
+                    if let Some((log, key)) = cones.as_mut() {
+                        log.push(BeamLog { key: *key * 16 + n_beams.min(15), mesh, verts: v, lamp });
+                        n_beams += 1;
+                    }
                     // the strip's colour is its vertices' (0x43D64D…0x43D7B1), unlit
                     items.push(nfs_renderer::DrawItem { layer_light: Some(unlit([1.0; 3])), ..nfs_renderer::DrawItem::new(mesh, mat, Mat4::IDENTITY) });
                 }
@@ -496,8 +618,17 @@ impl App {
         used: &mut [usize; 7],
         material: nfs_renderer::MaterialId,
         ((n, depth_bias), verts): ((usize, i32), &[nfs_renderer::Vertex]),
+        cover: &[nfs_renderer::CoverBox],
     ) {
         let Some(r) = renderer else { return };
+        // ENHANCEMENT E9 (SHADOW-REAL): how covered the patch stands (its vertices' mean), so it gives way to the sun's shadow by its own
+        // place (render only; 0 without covered boxes)
+        let cover = if cover.is_empty() || verts.is_empty() {
+            0.0
+        } else {
+            let c = verts.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.position)) / verts.len() as f32;
+            nfs_renderer::cover_weight(cover, c)
+        };
         let pool = &mut pools[n];
         if pool.len() <= used[n] {
             let mut m = nfs_renderer::MeshData::default();
@@ -537,6 +668,9 @@ impl App {
             alpha_ref: 10,
             early: true,
             depth_bias,
+            // ENHANCEMENT E9: fades where the sun's shadow map draws the car's own shadow (inert without E9)
+            csm: nfs_renderer::CSM_CAR_BLOB,
+            cover,
             ..nfs_renderer::DrawItem::new(mesh, material, Mat4::IDENTITY)
         });
     }
@@ -556,13 +690,72 @@ impl App {
     }
 }
 
+/// ENHANCEMENT E24: the fade-in time of a car's lamps at a tunnel mouth, ms.
+pub(crate) const TUNNEL_LAMP_IN: f64 = 350.0;
+/// ENHANCEMENT E24: the fade-out time after the car leaves the covered stretch, ms.
+pub(crate) const TUNNEL_LAMP_OUT: f64 = 700.0;
+
+/// a covered state that drops for less than this (ms) is a gap in the road's overhead flags, not a tunnel's
+/// end (castle: one tick inside a tunnel reads uncovered), so the fade does not start.
+pub(crate) const TUNNEL_HOLD: f64 = 250.0;
+
+/// ENHANCEMENT E24: every car's render-side tunnel lamp value (key: 0 the camera's car, 1 + i opponent i, 0x100 + i
+/// traffic, 0x200 + i police) and the lamp-clock time it was last stepped to. Never part of a car's state.
+#[derive(Default)]
+pub(crate) struct TunnelLamps {
+    cars: std::collections::HashMap<u32, (f32, f64)>,
+    /// the lamp-clock time each car was last seen covered ([`Self::value_held`])
+    covered_at: std::collections::HashMap<u32, f64>,
+}
+
+impl TunnelLamps {
+    /// [`Self::value`] with the covered state held for [`TUNNEL_HOLD`] ms after the last time it was true.
+    pub(crate) fn value_held(&mut self, key: u32, covered: bool, now_ms: f64) -> f32 {
+        if covered {
+            self.covered_at.insert(key, now_ms);
+        }
+        let held = covered || self.covered_at.get(&key).is_some_and(|&t| (0.0..=TUNNEL_HOLD).contains(&(now_ms - t)));
+        self.value(key, held, now_ms)
+    }
+
+    /// The car's value at `now_ms`, stepped from the last call toward its target (1 when `covered`, else 0). A first
+    /// call, a clock that went back (a restart) or a jump of more than a second (a pause, a teleport) snaps to the target.
+    pub(crate) fn value(&mut self, key: u32, covered: bool, now_ms: f64) -> f32 {
+        let target = if covered { 1.0 } else { 0.0 };
+        let e = self.cars.entry(key).or_insert((target, now_ms));
+        let dt = now_ms - e.1;
+        if !(0.0..=1000.0).contains(&dt) {
+            e.0 = target;
+        } else if covered {
+            e.0 = (e.0 + (dt / TUNNEL_LAMP_IN) as f32).min(1.0);
+        } else {
+            e.0 = (e.0 - (dt / TUNNEL_LAMP_OUT) as f32).max(0.0);
+        }
+        e.1 = now_ms;
+        e.0
+    }
+}
+
+/// ENHANCEMENT E15: the spotlights' downward tilt about the car's right axis, degrees (a headlight's cut-off).
+pub(crate) const SPOT_PITCH_DEG: f32 = 3.0;
+
+/// ENHANCEMENT E15 (ENH-CONES): a beam strip written this frame, kept to be faded once the frame's spots are chosen.
+pub(crate) struct BeamLog {
+    /// the car's key * 16 + the beam's number in the car: the fade ramp's key
+    pub(crate) key: u32,
+    pub(crate) mesh: nfs_renderer::MeshId,
+    pub(crate) verts: [nfs_renderer::Vertex; 18],
+    /// the lamp's world centre, as `spot_lamps` computes it for the same lamp
+    pub(crate) lamp: Vec3,
+}
+
 /// One draw of a car's effect pass 0x43D800, in the order it makes them (`App::lamp_draws`): a
 /// lamp's glare sprite (0x43CDD0), its road reflection (0x451D60, the quad and its depth bias) or
 /// its night beam's 18-vertex strip (0x43D4F0).
 pub(crate) enum LampDraw {
     Glare(nfs_renderer::DrawItem),
     Reflection([nfs_renderer::Vertex; 4], i32),
-    Beam([nfs_renderer::Vertex; 18]),
+    Beam([nfs_renderer::Vertex; 18], Vec3),
 }
 
 /// The camera's side of 0x451D60 (`App::lamp_reflection`): the eye, its row `+0xE8` (`right`), the
@@ -575,16 +768,39 @@ struct ReflectionEye {
     k: f32,
 }
 
+/// Which view a `App::dyn_items` pass draws the cars for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassKind {
+    /// the race's main view: the effect drive, the spots, the contact shadows, the sun cars, the windscreen run here only
+    Main,
+    /// the rear-view mirror's pass (0x468CA0): the camera's own car is not queued (0x4430EC)
+    Mirror,
+    /// ENHANCEMENT E49: an environment face's near cars, drawn as the mirror's pass draws them
+    EnvFace,
+}
+
+/// The lamp byte's bits (`car+0xD87`; the player's `lamp_bits`, `lamp_command`).
+pub(crate) mod lamp_bit {
+    /// bit 0: the headlights (slots 0 / 1; the night flag at `Car_init` 0x410C74, the lights key toggles it)
+    pub(crate) const HEADLIGHTS: u8 = 1;
+    /// bit 3: the left indicator (SIGNALLEFT)
+    pub(crate) const SIGNAL_LEFT: u8 = 8;
+    /// bit 4: the right indicator (SIGNALRIGHT)
+    pub(crate) const SIGNAL_RIGHT: u8 = 0x10;
+}
+
 /// One view pass's inputs for `App::dyn_items`: the frame's interpolation and the player's pose,
 /// whether it is the mirror's pass (with its frustum, `CullView`) and the view's screen for the LOD
-/// pick — the viewport's size and the render width the size is scaled by (0x43A2D7).
+/// pick — the viewport's size and the render width the size is scaled by (0x43A2D7) — and the frame's options
+/// (`opts`, read once by the main pass and handed on to the mirror's and the environment faces').
 #[derive(Clone, Copy)]
 pub(crate) struct DynPose {
+    pub(crate) opts: crate::app::render_scene::RenderOptions,
     pub(crate) alpha: f32,
     pub(crate) local_draw: Vec3,
     pub(crate) local_pos: Vec3,
     pub(crate) local_rot: Quat,
-    pub(crate) mirror_pass: bool,
+    pub(crate) pass: PassKind,
     pub(crate) cull: Option<nfs_game::world::CullView>,
     pub(crate) lod: (f32, f32),
     pub(crate) ref_width: f32,
@@ -600,14 +816,32 @@ pub(crate) struct PoolUse {
 }
 
 /// The dynamic meshes and materials the lamp draws are laid into: the headlight beams' (0x43D4F0:
-/// a strip of 18 vertices each, untextured and blended) and the road reflections' (0x451D60).
+/// a strip of 18 vertices each, untextured and blended) and the road reflections' (0x451D60). Also what each mesh of the skid
+/// strips' pool (`App::skid_pool`) was last written with (`skid_written`, `App::skid_items`).
 #[derive(Default)]
 pub(crate) struct LampPools {
     pub(crate) beam: Vec<nfs_renderer::MeshId>,
     pub(crate) beam_material: Option<nfs_renderer::MaterialId>,
     pub(crate) reflection: Vec<nfs_renderer::MeshId>,
     pub(crate) reflection_material: Option<nfs_renderer::MaterialId>,
+    pub(crate) skid_written: Vec<Option<SkidWritten>>,
 }
+
+/// A skid strip's mesh as last written: its vertices are a function of the strip's points and colours alone, so the same strip
+/// in the same mesh is not built and uploaded again (a strip changes per tick at most; the frames between draw it as it is).
+pub(crate) struct SkidWritten {
+    pub(crate) mesh: nfs_renderer::MeshId,
+    pub(crate) points: Vec<Vec3>,
+    pub(crate) colours: Vec<u32>,
+}
+
+impl SkidWritten {
+    pub(crate) fn holds(&self, mesh: nfs_renderer::MeshId, points: &[Vec3], colours: &[u32]) -> bool {
+        self.mesh == mesh && self.points.len() == points.len() && self.colours == colours && self.points.iter().zip(points).all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits))
+    }
+}
+
+pub(crate) use nfs_game::colour::argb_rgba;
 
 pub(crate) fn lamp_command(bits: u8, code: u8) -> u8 {
     match code {
@@ -641,12 +875,63 @@ pub(crate) fn lamp_command(bits: u8, code: u8) -> u8 {
 
 #[cfg(test)]
 mod lamp_tests {
-    use super::{App, HeadRamp, lamp_command};
+    use super::{App, HeadRamp, TUNNEL_HOLD, TUNNEL_LAMP_IN, TUNNEL_LAMP_OUT, TunnelLamps, lamp_command};
 
     const N: (bool, bool, bool) = (false, false, false);
 
     /// 0x439360: the tail lamps glow at 0.6 at night without the brake, full with it; gear 0 lights
     /// the reverse slot; a damage zone over 30 breaks its lamps (0x4398C6…).
+    #[test]
+    fn tunnel_lamps_fade_in_and_out_and_snap() {
+        let mut t = TunnelLamps::default();
+        // the first call snaps to the target (a still taken inside has its lamps lit)
+        assert_eq!(t.value(0, true, 1000.0), 1.0);
+        assert_eq!(t.value(1, false, 1000.0), 0.0);
+        // leaving: falls over TUNNEL_LAMP_OUT, no jump
+        let v = t.value(0, false, 1000.0 + TUNNEL_LAMP_OUT / 2.0);
+        assert!((v - 0.5).abs() < 1e-4, "{v}");
+        assert_eq!(t.value(0, false, 1000.0 + TUNNEL_LAMP_OUT), 0.0);
+        // entering: rises over TUNNEL_LAMP_IN; the same time again changes nothing (the mirror's pass)
+        assert_eq!(t.value(0, false, 2500.0), 0.0);
+        let a = t.value(0, true, 2500.0 + TUNNEL_LAMP_IN / 2.0);
+        assert!((a - 0.5).abs() < 1e-4, "{a}");
+        assert_eq!(t.value(0, true, 2500.0 + TUNNEL_LAMP_IN / 2.0), a);
+        // a clock that went back snaps
+        assert_eq!(t.value(0, false, 10.0), 0.0);
+    }
+
+    /// a one-tick gap in the covered bit inside a tunnel changes nothing; a real exit fades after the hold.
+    #[test]
+    fn tunnel_gap_is_held() {
+        let mut t = TunnelLamps::default();
+        assert_eq!(t.value_held(0, true, 1000.0), 1.0);
+        // a gap of two frames (31 ms apart): still 1
+        assert_eq!(t.value_held(0, false, 1031.0), 1.0);
+        assert_eq!(t.value_held(0, false, 1062.0), 1.0);
+        assert_eq!(t.value_held(0, true, 1093.0), 1.0);
+        // a real exit: the value starts to fall only after TUNNEL_HOLD, then falls over TUNNEL_LAMP_OUT
+        assert_eq!(t.value_held(0, false, 1093.0 + 200.0), 1.0);
+        let v = t.value_held(0, false, 1093.0 + TUNNEL_HOLD + TUNNEL_LAMP_OUT / 2.0 + 1.0);
+        assert!(v < 0.95 && v > 0.3, "{v}");
+        assert_eq!(t.value_held(0, false, 1093.0 + TUNNEL_HOLD + 2.0 * TUNNEL_LAMP_OUT), 0.0);
+    }
+
+    #[test]
+    fn tunnel_slots_light_only_what_the_car_leaves_dark() {
+        const N: (bool, bool, bool) = (false, false, false);
+        let off = App::lamp_slots(false, 0.0, false, false, N, None);
+        assert_eq!(App::lamp_slots_tunnel(0.0, false, 0.0, false, false, N, None), off);
+        let half = App::lamp_slots_tunnel(0.5, false, 0.0, false, false, N, None);
+        assert_eq!(half[0], (true, 0.5));
+        assert_eq!(half[2], (true, 0.3));
+        // lamps already on by the car's own byte: untouched
+        assert_eq!(App::lamp_slots_tunnel(1.0, true, 0.7, false, false, N, None), App::lamp_slots(true, 0.7, false, false, N, None));
+        // a broken lamp stays dark, a lit brake lamp stays as it was
+        let d = [40.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(!App::lamp_slots_tunnel(1.0, false, 0.0, false, false, N, Some(&d))[0].0);
+        assert_eq!(App::lamp_slots_tunnel(1.0, false, 0.0, true, false, N, None)[2], (true, 1.0));
+    }
+
     #[test]
     fn lamp_slots_glow_and_break() {
         let s = App::lamp_slots(true, 1.0, false, false, N, None);

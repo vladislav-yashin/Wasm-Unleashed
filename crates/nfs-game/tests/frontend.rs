@@ -2418,8 +2418,10 @@ fn the_deadzone_bar_carries_a_marker_and_four_handles() {
     assert_eq!(deadzone_handles(300, [0, 0x80]).map(|(r, _)| r), [1, 3, 2, 4]);
 }
 
-/// `data.picoffy` shifts a `NFS5.BOTTOMBARBUTTON`'s picture down — 0x4C9BDE, and only the three
-/// bottom-bar buttons that have an icon carry a non-zero one. `RE/notes/controls.md` §4.80.
+/// `data.picoffy` shifts a `NFS5.BOTTOMBARBUTTON`'s picture down — once: 0x4C9BDE's
+/// `[this+0x1D4]`, with the template's `pos.value=0,data.picoffy` reading 0 at runtime (live
+/// read; the stills show +6, not +12) — and only the three bottom-bar buttons that have an icon
+/// carry a non-zero one. `RE/notes/controls.md` §4.80.
 #[test]
 fn the_bottom_bar_icons_carry_a_y_offset() {
     let Ok(paths) = GamePaths::locate() else {
@@ -2939,6 +2941,34 @@ fn the_garage_lists_grouping_heights() {
     assert_eq!(era.height() + class.height() + car.height(), 42.0, "an era change");
     assert_eq!(class.height() + car.height(), 28.0, "a class change");
     assert_eq!(car.height(), 14.0, "any other row");
+}
+
+/// The car drop-downs' row heights, headings inside the row — `FEOwnedCarAccessor` slot 26
+/// 0x4F60F0 (42 / 28 / 14), `FEGenericCarAccessor` slot 26 0x4F39E0 (40 / 27 / 14), and the
+/// merged list's 13 px band on its first garage and first catalogue row (0x4F4D40).
+#[test]
+fn the_car_rows_carry_their_headings() {
+    use nfs_game::layout::{CarRow, CarRowKind, ListRow};
+    let row = |kind, n: usize, banner: bool| {
+        ListRow::Car(Box::new(CarRow {
+            kind,
+            banner: banner.then(|| "OWNED".to_string()),
+            headings: vec!["H".to_string(); n],
+            year: "'59".into(),
+            name: "356 A".into(),
+            rule_joins: false,
+            rule_tail: false,
+        }))
+    };
+    let owned = CarRowKind::Owned { swatch: [0, 0, 0, 0xFF] };
+    let stock = CarRowKind::Catalogue;
+    assert_eq!([2, 1, 0].map(|n| row(owned, n, false).height()), [42.0, 28.0, 14.0]);
+    assert_eq!([2, 1, 0].map(|n| row(stock, n, false).height()), [40.0, 27.0, 14.0]);
+    assert_eq!(row(owned, 2, true).height(), 55.0, "the OWNED band");
+    assert_eq!(row(stock, 2, true).height(), 53.0, "the FACTORY STOCK band");
+    // the car's own line sits under the band and 13 px per heading (0x4F4B19, 0x4F5D70)
+    let ListRow::Car(c) = row(owned, 2, true) else { unreachable!() };
+    assert_eq!(c.line_y(), 39.0);
 }
 
 /// `nfs5.car + 0x1C0` — the variant index, `controls.md` §4.145.

@@ -5,6 +5,11 @@
 
 use crate::*;
 
+/// The catalogue record whose `.sim` file is `sim_name` (case-insensitive): the lookup every start-up path makes.
+pub(crate) fn catalog_by_sim<'a>(catalog: &'a [nfs_formats::fedata::CarCatalogEntry], sim_name: &str) -> Option<&'a nfs_formats::fedata::CarCatalogEntry> {
+    catalog.iter().find(|c| c.sim.eq_ignore_ascii_case(sim_name))
+}
+
 /// What `main::run` read before building the [`App`]: the command line's choices, the loaded
 /// assets, the lists and the race options, under the names `run` gives them.
 pub(crate) struct AppInit<'a> {
@@ -22,6 +27,7 @@ pub(crate) struct AppInit<'a> {
     pub(crate) skill: Option<SkillTest>,
     pub(crate) records: Records,
     pub(crate) replay_file: Option<nfs_game::replay::ReplayFile>,
+    pub(crate) resim: Option<nfs_game::resim::Resim>,
     pub(crate) replay_setup: Option<nfs_game::replay::ReplaySetup>,
     pub(crate) track_name: &'a str,
     pub(crate) car_name: &'a str,
@@ -52,6 +58,11 @@ pub(crate) struct AppInit<'a> {
     pub(crate) music_lengths: Vec<u32>,
     pub(crate) audio_settings: nfs_audio::music::Settings,
     pub(crate) sound_set: String,
+    // ENHANCEMENT framework: the switches and the mode `run` read at start-up
+    pub(crate) enh: nfs_renderer::Enhancements,
+    pub(crate) enh_mode: nfs_game::enhanced::Mode,
+    /// ENH-VIEW: the player's set kept behind the original-look view the last run ended in (`None`: no view)
+    pub(crate) enh_stash: Option<nfs_renderer::Enhancements>,
 }
 
 impl App {
@@ -71,6 +82,7 @@ impl App {
             skill,
             records,
             replay_file,
+            resim,
             replay_setup,
             track_name,
             car_name,
@@ -101,12 +113,35 @@ impl App {
             music_lengths,
             audio_settings,
             sound_set,
+            enh,
+            enh_mode,
+            enh_stash,
         } = init;
         App {
             net_launch: Default::default(),
-            slides: Default::default(),
-            pages: Default::default(),
-            scripted_hud: Default::default(),
+            hud_state: HudState {
+                slides: Default::default(),
+                pages: Default::default(),
+                scripted_hud: Default::default(),
+                hud_cfg: std::cell::RefCell::new(HudCfgCache::default()),
+                hud_clock_base: 0.0,
+                hud_scale: std::cell::Cell::new(1.0),
+                hud_keys: HudKeys::new(1, 4, false, true),
+                replay_bar: nfs_game::replay::BarState::new(),
+                race_pointer: Default::default(),
+                bar_press: None,
+                hud_key_script: nfs_game::config::cfg().nfs_hud_keys_1.as_str().or(nfs_game::config::cfg().nfs_hud_keys.as_str()).map(|s| parse_hud_keys(s).into()).unwrap_or_default(),
+                hud_records: None,
+                pause_sel: 0,
+                pause_confirm: None,
+                hud_hover: None,
+                bar_script: nfs_game::config::cfg().nfs_replay_press.as_str().map(parse_press_script).unwrap_or_default(),
+                hover_script: nfs_game::config::cfg().nfs_replay_hover.as_str().map(parse_hover_script).unwrap_or_default(),
+                cone_flash: 0,
+                hud_cones: Default::default(),
+                hud_metres: Vec::new(),
+                wrong_way_blink: (0, 0, true),
+            },
             fe: FrontEnd {
                 era_music: false,
                 bar_grab: None,
@@ -115,6 +150,7 @@ impl App {
                 chronicle_sel: 0,
                 chronicle_year_idx: None,
                 chronicle_slider_drag: None,
+                carsetup_slider_drag: None,
                 picker_prev: None,
                 generic_colour_row: None,
                 usedcars_showparts: false,
@@ -129,6 +165,7 @@ impl App {
                 binding_base: None,
                 controllers_sel: 0,
                 pads_sel: 0,
+                deadzone: vec![nfs_game::layout::DEADZONE_DEFAULT],
                 resolution_sel: 0,
                 resolution_pending: None,
                 owned_seen: None,
@@ -156,10 +193,12 @@ impl App {
                 camera_current: 0,
                 camera_list: [0, 1, 2, 3],
                 camera_pic_click: Default::default(),
+                quit_saved: false,
                 race_game_type: None,
                 xxdefxx: None,
                 track_tables,
                 cursor: None,
+                pointer_px: None,
                 // both of `Parts.AllParts`'s sections start closed (0x515190, 0x515193)
                 parts_open: [false, false],
                 shop: parts_shop::PartsShop::default(),
@@ -173,11 +212,19 @@ impl App {
                 // `NFS_FE_CLOCK` preloads this the same way it preloads `LayoutScreen::clock_ms`
                 // (layout.rs), so the turntable (`room.spin_turns`, `frontend-3d.md` §3) can be
                 // pinned for a still — the room's clock was previously never seeded from it at all
-                ms: std::env::var("NFS_FE_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                ms: nfs_game::config::cfg().nfs_fe_clock.as_str().and_then(|v| v.parse().ok()).unwrap_or(0),
                 dealer_row: None,
                 dealer_prev: None,
                 room_car_half: None,
                 garage_shadow_prev: None,
+                enh_room: Vec::new(),
+                enh_refl: 0.0,
+                enh_env_kind: 0,
+                enh_env_size: 0,
+                enh_env_eye: Vec3::ZERO,
+                enh_env_done: 0,
+                enh_env_next: 0,
+                enh_car_pos: None,
                 garage_shadow_tex: None,
                 blob_shadow: None,
                 victory_movie: None,
@@ -193,16 +240,19 @@ impl App {
                 main_music_stamp: 0,
                 timer_origin: nfs_platform::time::Instant::now(),
                 loading: None,
-                loading_still: std::env::var("NFS_FE_LOADING").ok().and_then(|v| v.trim().parse().ok()),
+                loading_still: nfs_game::config::cfg().nfs_fe_loading.as_str().and_then(|v| v.trim().parse().ok()),
                 race_loading: None,
-                race_loading_still: std::env::var("NFS_RACE_LOADING").ok().and_then(|v| v.trim().parse().ok()),
                 #[cfg(target_arch = "wasm32")]
                 web_track_loading: None,
+                race_loading_still: nfs_game::config::cfg().nfs_race_loading.as_str().and_then(|v| v.trim().parse().ok()),
                 startup_still: None,
                 strings: fe_strings,
                 layout_name: cli.layout.clone().or(fe_start),
                 layout_sel: 0,
                 layout_nav_used: false,
+                pad_target: None,
+                pad_centre: (0.0, 0.0),
+                pad_serial: 0,
                 layout_open_combo: None,
                 list_drag: None,
                 combo_drag: None,
@@ -210,41 +260,38 @@ impl App {
                 combo_arrow_repeat: None,
                 nav: nfs_game::layout::nav::Nav::new(),
                 layout_under: Vec::new(),
+                base_pending: None,
             },
-            layout_sweep,
+            glue: Glue {
+                layout_sweep,
+                shot_settle_ms: 0.0,
+                scripted: autotest.is_some(),
+                stuck_ticks: 0,
+                shot_target: (screenshot.is_some() || nfs_game::config::cfg().nfs_race_loading.is_set() || nfs_game::config::cfg().nfs_loading_shot.is_set()).then(shot_geometry),
+                screenshot,
+                autotest,
+                session_races: nfs_game::config::cfg().nfs_autotest_races.as_str().and_then(|v| v.trim().parse().ok()).unwrap_or(1),
+                window_frames: false,
+                test_alpha: None,
+            },
             registry: nfs_formats::fetxt::Registry::load(&paths.root),
             language: paths.language(),
             ini: paths.nfs5_ini(),
             choices: std::collections::HashMap::new(),
-            hud_cfg: std::cell::RefCell::new(HudCfgCache::default()),
             paths,
-            net: Network {
-                session: net,
-                leaving: Vec::new(),
-                lobby: None,
-                start_due: false,
-                join_notified: false,
-                lobby_sent: false,
-                lobby_car: None,
-                lobby_setsel: false,
-                race: None,
-                connect_pending: false,
-                connect_opened: false,
+            net: Network { session: net, leaving: Vec::new(), lobby: None, start_due: false, join_notified: false, lobby_sent: false, lobby_car: None, lobby_setsel: false, race: None, connect_pending: false, connect_opened: false, signon: None, persona: None, signon_latch: false,
                 #[cfg(target_arch = "wasm32")]
                 start: None,
                 #[cfg(target_arch = "wasm32")]
                 start_ready: false,
                 #[cfg(target_arch = "wasm32")]
-                barriers: std::collections::VecDeque::new(),
+                barriers: Default::default(),
             },
             career,
             career_opponents: launch.career_opponents,
             cheat_bits_live: None,
             // diagnostic: `NFS_OPPCAR=0..4` picks `OpponentCar.Car` without going through the menu
-            opp_choice: std::env::var("NFS_OPPCAR")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            opp_choice: super::glue::scripted::env_opp_car(),
             player_car_id: None,
             skill,
             smackables: Default::default(),
@@ -256,31 +303,30 @@ impl App {
             local_prev: None,
             frame_dt: 1.0 / 60.0,
             fe_ms_carry: 0.0,
+            anim_ms: 17,
             pause_ticks: 0.0,
             pause_offset: 0.0,
-            hud_clock_base: 0.0,
-            hud_scale: std::cell::Cell::new(1.0),
-            hud_keys: HudKeys::new(1, false, true),
-            replay_bar: nfs_game::replay::BarState::new(),
-            bar_press: None,
-            hud_key_script: std::env::var("NFS_HUD_KEYS_1").or_else(|_| std::env::var("NFS_HUD_KEYS")).map(|s| parse_hud_keys(&s).into()).unwrap_or_default(),
             race_order: Default::default(),
+            opp_sort_keys: Vec::new(),
             audio_paused: false,
             results_billboard: None,
             billboard_key: 0,
             paused: false,
-            knockout: None,
-            opp_cars: Vec::new(),
-            knockout_round: false,
-            player_grid_override: launch.player_grid,
+            ko: KnockoutState {
+                knockout: None,
+                opp_cars: Vec::new(),
+                knockout_round: false,
+                player_grid_override: launch.player_grid,
+                quick_knockout: launch.quick_knockout,
+                player_eliminated: false,
+            },
             exchange_in: None,
             replay_net: None,
+            resim: resim.map(|r| super::resim::ResimRun::new(r, cli.resim_out.clone())),
             replay_view: 0,
             crt_rand: nfs_game::movie_overlay::CRand::new(1),
             backwards: launch.backwards,
             mirror: launch.mirror,
-            quick_knockout: launch.quick_knockout,
-            player_eliminated: false,
             records,
             replay: Playback {
                 stream: Some(match &replay_file {
@@ -295,9 +341,7 @@ impl App {
                         track: track_name.to_string(),
                         car: car_name.to_string(),
                         sim: sim_name.clone(),
-                        car_id: catalog
-                            .iter()
-                            .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+                        car_id: catalog_by_sim(&catalog, &sim_name)
                             .map(|c| c.id)
                             .unwrap_or(0),
                         paint,
@@ -330,7 +374,7 @@ impl App {
             // carries the seed so playback re-simulates the same traffic, police and AI
             // (**test glue**: `NFS_CHEAT_BITS` sets the cheat bits a name-box code would, for the scripted runs)
             cheat_bits: {
-                let bits: u32 = std::env::var("NFS_CHEAT_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let bits: u32 = nfs_game::config::cfg().nfs_cheat_bits.as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
                 // a recording's `DERBY` word (0x1B, the block `Replay_begin` restores)
                 match replay_setup.as_ref().and_then(|r| r.derby) {
                     Some(true) => bits | CHEAT_DERBY,
@@ -344,68 +388,34 @@ impl App {
                 // `fe.txt`'s `rand_seed`, as `start_race` reads it for every live race
                 (None, None) => fe_rand_seed,
             },
-            scripted: autotest.is_some(),
-            stuck_ticks: 0,
-            detail: std::env::var("NFS_DETAIL")
-                .ok()
+            detail: nfs_game::config::cfg().nfs_detail
+                .as_str()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1.0),
+            view_distance: 3,
+            shot_counter: 0,
             records_path,
-            car_id: catalog
-                .iter()
-                .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+            car_id: catalog_by_sim(&catalog, &sim_name)
                 .map(|c| c.id)
                 .unwrap_or(0),
             player_name: nfs_game::save::read_player_lst(&nfs_game::save::save_dir())
                 .and_then(|s| nfs_game::save::Profile::from_stem(&s))
                 .map(|p| p.display_name())
                 .unwrap_or_else(|| "DRIVER".to_string()),
-            hud_records: None,
             records_spoken: false,
-            pause_sel: 0,
-            pause_confirm: None,
-            hud_hover: None,
             replay_save: ReplaySave::default(),
-            bar_script: std::env::var("NFS_REPLAY_PRESS")
-                .ok()
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|e| {
-                            let (t, c) = e.split_once(':')?;
-                            Some((t.trim().parse().ok()?, c.trim().parse().ok()?))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            hover_script: std::env::var("NFS_REPLAY_HOVER")
-                .ok()
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|e| {
-                            let (t, c) = e.split_once(':')?;
-                            let c = c.trim();
-                            Some((t.trim().parse().ok()?, if c == "off" { None } else { Some(c.parse().ok()?) }))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
             results: None,
             auto_replay_due: false,
             mission_result: None,
-            cone_flash: 0,
-            hud_cones: Default::default(),
             start_damage: [0; 8],
             track,
             car,
-            shot_target: (screenshot.is_some() || std::env::var_os("NFS_RACE_LOADING").is_some() || std::env::var_os("NFS_LOADING_SHOT").is_some()).then(shot_geometry),
-            screenshot,
-            autotest,
             fe_rng: nfs_game::opponents::FeRng::new(0),
             race_pass: false,
-            session_races: std::env::var("NFS_AUTOTEST_RACES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1),
             session_replayed: false,
             intro: None,
             intro_done: None,
+            fullscreen_start_pending: false,
             idle_movie_due: false,
             idle_movie_running: false,
             window: None,
@@ -420,7 +430,9 @@ impl App {
             scene: Scene::default(),
             camera: Camera::default(),
             input: InputState::default(),
-            gamepads: Gamepads::new(),
+            gamepads: if cli.headless_resim() { Gamepads::none() } else { Gamepads::new() },
+            pad_icons: None,
+            draws: DrawHandles::default(),
             ff: None,
             ff_levels: nfs_physics::force_feedback::FfLevels { total: 50, road: 50, engine: 50, collision: 50, grip: 50 },
             pad_ff: Default::default(),
@@ -429,39 +441,33 @@ impl App {
             specs,
             vehicle: None,
             camera_mode,
-            weather_kept: None,
-            anim_cam: AnimCamSlot::Off,
-            anim_cam_counter: 0,
+            ambient: Ambient {
+                weather_kept: None,
+                flare_defs: Vec::new(),
+                street_lamps: None,
+                cover: None,
+                lens: Default::default(),
+                weather: None,
+                drops_quad: None,
+                drops_until: 0.0,
+                rain: Default::default(),
+                tunnel_lamps: Default::default(),
+                spot_cover: Default::default(),
+            },
+            cam: CameraSlot::new(),
             cam_anims: Vec::new(),
             camera_cycle,
             skid: nfs_game::skidmarks::SkidMarks::new(),
-            skid_pool: Vec::new(),
-            particle_draw: None,
-            shadow_draw: None,
-            shadow_meshes: Default::default(),
-            glare_draw: None,
-            glare_star: [None, None],
-            lamp_pools: LampPools::default(),
-            flare_defs: Vec::new(),
-            flare_sprites: std::collections::HashMap::new(),
-            sun_sprites: std::collections::HashMap::new(),
-            lens_sprites: std::collections::HashMap::new(),
-            lens: Default::default(),
             track_particles: None,
             walk_calls: 0,
             track_particle_defs: Vec::new(),
-            track_particle_sprites: std::collections::HashMap::new(),
             car_effects: None,
             car_effect_defs: Vec::new(),
-            weather: None,
-            weather_draws: [None, None],
-            splat_draw: None,
-            streak_draw: None,
-            article_draws: Vec::new(),
             draw_distance: 700.0,
             track_item_range: (0, 0),
             effect_item_range: (0, 0),
             blended_dyn_items: Vec::new(),
+            temporal_sig: None,
             scratch: Default::default(),
             ai_hits_buf: Vec::new(),
             order_cache: Default::default(),
@@ -469,9 +475,9 @@ impl App {
             view_far: 700.0,
             pool_used: PoolUse::default(),
             dyn_pose: None,
-            test_alpha: None,
+            camfx: Default::default(),
             sky_item_range: (0, 0),
-            particles_left_ref_one: false,
+            weather_alpha_ref_one: false,
             track_cameras: None,
             slices: None,
             race: None,
@@ -511,10 +517,7 @@ impl App {
             racing_line: None,
             num_opponents: launch.opponents,
             player_grid: 0,
-            hud_metres: Vec::new(),
-            rear_mirror: None,
-            mirror_tex: None,
-            wrong_way_blink: (0, 0, true),
+            refl: Reflect::default(),
             record,
             net_dump: None,
             exchange_tick_at: Instant::now(),
@@ -527,31 +530,27 @@ impl App {
             follow_road,
             player_ai: None,
             car_half_width: 0.9,
-            chase_offset: None,
-            chase_prev: None,
-            chase_settle: 0,
-            slot_view: None,
             slot_key_enters: 0,
+            enh,
+            enh_mode,
+            enh_stash,
+            enh_auto_pending: false,
+            enh_ref: None,
+            enh_panel_dirty: false,
+            enh_live_dirty: false,
+            enh_live_cache: Default::default(),
             fe0: !use_menu && career_id.is_none() && !mission_flag && replay_file.is_none(),
-            slot_seen: (0, 0),
-            look_yaw: None,
-            look_held: [false; 3],
             lamp_bits: 0,
             hud_hidden: false,
-            orbit: Orbit::default(),
             head_ramp: HeadRamp::default(),
-            camera_tick: 0,
+            cone_fade: Default::default(),
             audio_cam: None,
-            cam_hist: Default::default(),
             colour_idx: Default::default(),
-            flip_side: None,
-            slot_eye: None,
-            replay_wander: Default::default(),
-            circle: (nfs_game::camera::CircleCam::default(), 0xFFFF, 0),
             cam_slice: None,
             wall_hits: 0,
             resets: 0,
             hud: None,
+            panel: Default::default(),
             // **A launch with no front end (`fe = 0`) never runs 0x4EB710** (called from 0x4ECF00, the front
             // end's launch): the ten dial options (`SPEEDOSTYLEKMH` … `SPEEDOTOTALUNITS`, 0x657DF4…0x657E1C)
             // keep their cleared values, so HSpeedometer 0x42E710 / HTach 0x42F3A0 build style 0 faces
@@ -560,9 +559,7 @@ impl App {
             dials: if !use_menu && career_id.is_none() && !mission_flag && replay_file.is_none() {
                 Some((nfs_formats::fedata::DialSpec::CLEARED, nfs_formats::fedata::DialSpec::CLEARED, nfs_formats::fedata::DialSpec::CLEARED))
             } else {
-                catalog
-                    .iter()
-                    .find(|c| c.sim.eq_ignore_ascii_case(&sim_name))
+                catalog_by_sim(&catalog, &sim_name)
                     .map(|c| (c.dial_kmh, c.dial_mph, c.dial_tach))
             },
             paint: launch.look.paint,
@@ -597,15 +594,13 @@ impl App {
             },
             sim_name: sim_name.clone(),
             race_skill: launch.skill,
-            last_frame: Instant::now(),
-            occluded: false,
+            pace: Pacing::new(),
+            pointer_hidden: None,
+            debug_menu: cli.debug_menu,
             presented: None,
             idle_check: None,
-            accumulator: Duration::ZERO,
             tick: 0,
             cop_blips: Vec::new(),
-            frames: 0,
-            fps_timer: Instant::now(),
         }
     }
 }

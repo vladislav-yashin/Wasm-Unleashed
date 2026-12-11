@@ -6,13 +6,15 @@ license.workspace = true
 
 [dependencies]
 nfs-platform.workspace = true
+# ENHANCEMENT E41: the HD texture export (`hdpack::export`) reports with context
+anyhow.workspace = true
+nfs-devdata.workspace = true
 nfs-formats.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-nfs-renderer.workspace = true
+nfs-gfxdata.workspace = true
 glam.workspace = true
 nfs-physics.workspace = true
-
-[dev-dependencies]
-# `examples/fshdump.rs` writes the decoded pages out as PNGs
+# ENHANCEMENT E41: the HD texture pack's PNGs are read by `hdpack` (the examples write PNGs with it too)
 image.workspace = true
+bcdec_rs = "0.2.0"

@@ -8,6 +8,9 @@
 //!   folder). A start that finds the file already there knows the previous one never reached [`CONFIRM_SECS`] of life
 //!   nor a clean exit; it writes `gpu-safe.flag` and runs in safe mode: `NFS_GPU_PROFILE=minimal` (a device with no
 //!   optional feature) and, on Windows, `WGPU_BACKEND=dx12`, unless the player set either variable.
+//! * ENHANCEMENT (enhanced game): a safe start also runs with every enhancement off ([`safe`]; an explicit `NFS_ENH` wins),
+//!   and picking a set in the options panel ends safe mode at once ([`clear_safe`]). An `enh-safe.flag` left by an older
+//!   build is honoured once as `gpu-safe.flag` and removed.
 //! * safe mode lasts ONE start: a safe start that survives (lives [`CONFIRM_SECS`], or ends cleanly) drops the flag,
 //!   so the next start tries the normal path again; if that start dies too, the guard puts the following one in safe
 //!   mode again.
@@ -39,14 +42,30 @@ fn enabled() -> bool {
 
 /// The data directory (beside `NFS5_SAVE_DIR` when that is set, as the log is: a test never touches the real one).
 fn dir() -> PathBuf {
-    std::env::var_os("NFS5_SAVE_DIR")
-        .and_then(|d| PathBuf::from(d).parent().map(|p| p.to_path_buf()))
+    nfs_game::config::save_root_override()
+        .and_then(|d| d.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(nfs_assets::platform::data_dir)
+}
+
+/// PLATFORM GLUE (shader cache): `shader-cache` in the port's data directory (inside `NFS5_SAVE_DIR` when that is set, as
+/// `enhancements.json` is: a scripted run never touches the player's); `NFS_SHADER_CACHE_DIR` names another folder,
+/// `NFS_SHADER_CACHE=0` turns the cache off.
+fn shader_cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("NFS_SHADER_CACHE").is_some_and(|v| v == "0") {
+        tracing::info!("NFS_SHADER_CACHE=0: no shader cache");
+        return None;
+    }
+    let dir = std::env::var_os("NFS_SHADER_CACHE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| nfs_game::config::save_root().join("shader-cache"));
+    tracing::info!(dir = %dir.display(), "shader cache");
+    Some(dir)
 }
 
 /// Called once at start-up, before any GPU work and before other threads exist. Sets up the plain-device environment
 /// when the run is in safe mode.
 pub fn begin() {
+    // PLATFORM GLUE (shader cache, `RE/notes/shader-cache.md`): the renderer's folder for the pipelines / compiled shaders kept between
+    // starts, set before the device is made (every windowed start, scripted or not)
+    nfs_renderer::set_shader_cache_dir(shader_cache_dir());
     if !enabled() {
         return;
     }
@@ -54,7 +73,14 @@ pub fn begin() {
     let _ = nfs_platform::fs::create_dir_all(&d);
     let guard = d.join("startup.guard");
     let flag = d.join("gpu-safe.flag");
-    if guard.host_exists() {
+    // the older build's flag (enhanced game: `enh-safe.flag`) counts once, as this one's, and is removed
+    let old = d.join("enh-safe.flag");
+    if old.exists() {
+        tracing::warn!("found the older build's enh-safe.flag: safe mode for this start");
+        let _ = nfs_platform::fs::write(&flag, b"the previous start did not finish; this start asks for a plain GPU device\n");
+        let _ = nfs_platform::fs::remove_file(&old);
+    }
+    if guard.exists() {
         tracing::warn!("the previous start did not finish (a crash?): safe mode for this start");
         let _ = nfs_platform::fs::write(&flag, b"the previous start did not finish; this start asks for a plain GPU device\n");
     }
@@ -84,6 +110,19 @@ pub fn begin() {
             }
         })
         .ok();
+}
+
+/// Whether this start is in safe mode (the caller turns the enhancements off then).
+pub fn safe() -> bool {
+    SAFE.load(Ordering::Relaxed)
+}
+
+/// ENHANCEMENT: the player chose a set: safe mode is over.
+pub fn clear_safe() {
+    if SAFE.swap(false, Ordering::Relaxed) {
+        let _ = nfs_platform::fs::remove_file(dir().join("gpu-safe.flag"));
+        tracing::info!("a set was chosen in the panel: safe mode is over");
+    }
 }
 
 /// The run ended cleanly (or with a reported error): this start counts as survived.
