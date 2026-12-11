@@ -44,6 +44,15 @@ If the screenshot omits the reported patch, keep its identity unresolved until
 a rendered view or a more precise location confirms it. Do not present the
 nearest plausible material as the confirmed cause.
 
+## Diagnose geometry that changes with distance
+
+When a defect changes with distance, trace which CRP LOD the renderer selects
+at each observed distance. Inspect both the LODs of the edited article and
+nearby standalone objects or instances that may use similar artwork. For
+visual-only replacements, compare the collision source geometry against the
+baseline and verify that the render LODs select the intended meshes. Use near
+and distant views of the same landmark to check the result.
+
 ## Compare sampling density
 
 Compare world-space length/area to the UV extent actually used. For a square

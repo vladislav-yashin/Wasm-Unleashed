@@ -64,6 +64,12 @@ the last selected pack wins a conflicting path. Avoid simultaneous local
 publishers writing the same catalog. Preserve old referenced objects/manifests
 for active sessions and rollback; do not clear the object store to refresh a mod.
 
+If the current catalog entry should stay available while a candidate is being
+checked, use a temporary local pack ID with `enabled_by_default: false`. Select
+only the candidate among packs that override the same files. After accepting
+it, publish the verified payload under the intended ID and verify the archive
+against that final manifest.
+
 Verify the catalog manifest's hash and size, every replacement object's hash and
 size, and that the manifest contains exactly the intended game paths. Confirm
 the original base manifest and installation hashes are unchanged. Run resource
