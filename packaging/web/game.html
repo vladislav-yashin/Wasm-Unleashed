@@ -25,7 +25,7 @@
 <progress id="progress" value="0" max="1" aria-label="Loading progress" data-i18n-aria-label="loader.progress"></progress>
 <p class="loading-hint" data-i18n="loader.hint">Keyboard, touch or controller. Your progress stays in this browser.</p>
 <fieldset id="mod-settings" hidden><legend data-i18n="mods.title">Mod packs</legend><p data-i18n="mods.hint">Selected packs override game files. Later packs take priority.</p><div id="mod-list"></div></fieldset>
-<div class="loading-actions"><button id="start" data-i18n="action.start">Start</button><label class="unlock-name" title="Name of the built-in unlocked profile; applies at the next start" data-i18n-title="toolbar.unlockNameHint"><span data-i18n="toolbar.unlockName">UnlockAll name</span><input id="unlock-name" type="text" value="UnlockAll" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="UnlockAll name" data-i18n-aria-label="toolbar.unlockName"></label><a href="./" data-i18n="loader.back">Back to the game page</a></div>
+<div class="loading-actions"><button id="start" data-i18n="action.start">Start</button><button id="restart-original" type="button" hidden data-i18n="graphics.restart" data-i18n-title="graphics.restartHint" title="Try without enhancements; saved graphics settings are not changed">Restart with Original</button><label class="unlock-name" title="Name of the built-in unlocked profile; applies at the next start" data-i18n-title="toolbar.unlockNameHint"><span data-i18n="toolbar.unlockName">UnlockAll name</span><input id="unlock-name" type="text" value="UnlockAll" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="UnlockAll name" data-i18n-aria-label="toolbar.unlockName"></label><a href="./" data-i18n="loader.back">Back to the game page</a></div>
 <details id="loading-details" hidden><summary data-i18n="loader.details">Technical details</summary><pre id="loading-error"></pre></details>
 <noscript><p>JavaScript is required to run the game. Enable it and reload this page.</p></noscript>
 </div>
@@ -46,6 +46,7 @@
 </select>
 <select id="graphics-preset" disabled aria-label="Graphics preset" data-i18n-aria-label="graphics.title" aria-describedby="graphics-status">
 <option value="original" data-i18n="graphics.original">Original</option>
+<option value="safe-original" disabled hidden data-i18n="graphics.safeOriginal">Original (temporary)</option>
 <option value="lite" data-i18n="graphics.lite">Lite</option>
 <option value="enhanced" data-i18n="graphics.enhanced">Enhanced</option>
 <option value="custom" disabled data-i18n="graphics.custom">Custom</option>

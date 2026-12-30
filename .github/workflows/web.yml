@@ -64,7 +64,7 @@ jobs:
         run: python3 tools/web/build.py
 
       - name: Test the packaged WASM on WebGPU and WebGL without game data
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: |
           google-chrome --version
           python3 tools/web/graphics_smoke.py --browser google-chrome
@@ -92,9 +92,18 @@ jobs:
         with:
           toolchain: stable
       - name: Install native test dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libasound2-dev
       - name: Run renderer capability and browser preference tests
+        # These logic tests never create a desktop window. Ubuntu runners can have a partial
+        # X11/Wayland SDK, making SDL3's configure depend on unrelated extensions (e.g. XTEST).
+        # Use SDL's headless build for this test job only, leaving shipped targets unchanged.
         run: |
+          cat > "$RUNNER_TEMP/sdl-test.cmake" <<'CMAKE'
+          set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "headless unit tests" FORCE)
+          set(SDL_X11 OFF CACHE BOOL "headless unit tests" FORCE)
+          set(SDL_WAYLAND OFF CACHE BOOL "headless unit tests" FORCE)
+          CMAKE
+          export CMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/sdl-test.cmake"
           cargo test --locked -p nfs-renderer --lib web_enhancements::tests
           cargo test --locked -p nfs-game --lib enhanced::web::tests
 

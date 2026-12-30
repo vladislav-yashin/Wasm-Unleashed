@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installGraphics, STORAGE_KEY } from './graphics.mjs';
+import { installGraphics, recoveryUrl, usesRecovery, normalUrl, STORAGE_KEY } from './graphics.mjs';
 
 function fixture(options = {}) {
   const values = options.values ?? new Map(), events = {};
@@ -51,4 +51,38 @@ test('blocked storage keeps the live choice and reports that it is not saved', (
   for (const event of [events.keydown, events.keyup]) {
     let count = 0; event({stopPropagation() { count++; }}); assert.equal(count,1);
   }
+});
+
+
+test('safe start exposes a temporary Original value and can remember Original explicitly', () => {
+  const values = new Map([[STORAGE_KEY, 'enhanced-profile']]);
+  const {api, select, status, pick} = fixture({values, originalOnce:true});
+  assert.equal(api.read(), '');
+  api.report(true, 'original');
+  assert.equal(select.value,'safe-original');
+  assert.equal(status.textContent,'graphics.safeHint');
+  assert.equal(values.get(STORAGE_KEY),'enhanced-profile');
+  pick('original'); assert.equal(api.take(),1);
+  // Renderer acknowledges/saves an explicit Original even if effective settings were unchanged.
+  api.save('original-profile'); api.report(true, 'original');
+  assert.equal(select.value,'original');
+  assert.equal(status.textContent,'');
+  assert.equal(fixture({values}).api.read(),'original-profile');
+});
+
+test('Original recovery navigation retains other query parameters and fragments', () => {
+  const base = 'https://game.example/game.html?data=https%3A%2F%2Fcdn.example%2Fpack%2F&lang=ru&x=1&x=2#play';
+  const safe = recoveryUrl(base);
+  assert.ok(usesRecovery(safe));
+  const parsed = new URL(safe);
+  assert.equal(parsed.searchParams.get('data'),'https://cdn.example/pack/');
+  assert.equal(parsed.searchParams.get('lang'),'ru');
+  assert.deepEqual(parsed.searchParams.getAll('x'), ['1','2']);
+  assert.equal(parsed.hash,'#play');
+  assert.equal(parsed.origin,'https://game.example');
+  assert.equal(normalUrl(safe),base);
+  assert.equal(normalUrl(base),base);
+  const old = 'https://game.example/game.html?graphics=old&graphics=lite';
+  assert.equal(normalUrl(old),old);
+  assert.equal(new URL(recoveryUrl(old)).searchParams.getAll('graphics').length,1);
 });

@@ -9,6 +9,8 @@ const requested = params.get("backend");
 const denyDevice = params.get("deny") === "device";
 let deviceDenied = false;
 const stages = [];
+let hdrPasses = 0, bloomPasses = 0, dirtBindings = 0;
+const views = new WeakMap();
 let baseline, device, gl, settled = false;
 function report(ok, detail) {
   if (settled) return;
@@ -30,6 +32,31 @@ try {
   // a browser that exposes navigator.gpu but cannot provide an adapter.
   if (requested === "webgl" && !denyDevice && navigator.gpu)
     Object.defineProperty(navigator.gpu, "requestAdapter", {value: async () => null});
+  if (globalThis.GPUTexture && globalThis.GPUCommandEncoder && globalThis.GPUDevice) {
+    // GPU-side witnesses complement the pixels and requested settings: an accidentally
+    // disabled HDR/chain branch must not count as a working effect.
+    const createView = GPUTexture.prototype.createView;
+    GPUTexture.prototype.createView = function(...args) {
+      const view = createView.apply(this, args);
+      views.set(view, {format:args[0]?.format ?? this.format, label:this.label});
+      return view;
+    };
+    const beginRenderPass = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function(desc) {
+      const pass = beginRenderPass.call(this, desc);
+      if (Array.from(desc.colorAttachments).some(a => a && views.get(a.view)?.format === "rgba16float"))
+        hdrPasses++;
+      if (desc.label === "bloom") bloomPasses++;
+      return pass;
+    };
+    const createBindGroup = GPUDevice.prototype.createBindGroup;
+    GPUDevice.prototype.createBindGroup = function(desc) {
+      const group = createBindGroup.call(this, desc);
+      if (desc.label === "bloom (tone map)" && Array.from(desc.entries).some(e => views.get(e.resource)?.label === "lens dirt"))
+        dirtBindings++;
+      return group;
+    };
+  }
   if (globalThis.GPUAdapter) {
     const original = GPUAdapter.prototype.requestDevice;
     GPUAdapter.prototype.requestDevice = async function(...args) {
@@ -51,7 +78,8 @@ try {
   probe.width = 48; probe.height = 32;
   const ctx = probe.getContext("2d", {willReadFrequently:true});
   // Called in the same JS task as present(), before WebGL's default drawing buffer is discarded.
-  globalThis.nfsSmokeFrame = stage => {
+  globalThis.nfsSmokeFrame = (stage, hdr, dirt) => {
+    if (hdr && !hdrPasses || dirt && (!bloomPasses || !dirtBindings)) return false;
     const canvas = document.querySelector("canvas");
     if (!canvas || !canvas.width || !canvas.height) return false;
     ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
@@ -65,6 +93,7 @@ try {
     if (stage === "original") baseline = Uint8ClampedArray.from(pixels);
     if (stage === "restored" && (!baseline || pixels.some((v,i) => Math.abs(v-baseline[i]) > 2))) return false;
     stages.push(stage);
+    hdrPasses = 0; bloomPasses = 0;
     return true;
   };
   globalThis.nfsSmokeDone = async (backend, label) => {

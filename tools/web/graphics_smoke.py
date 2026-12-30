@@ -16,6 +16,8 @@ import time
 from urllib.parse import unquote, urlsplit
 
 STAGES = ['original', 'lite', 'enhanced', 'restored']
+PROBE_STAGES = ['probe']
+PROBE_PAGE = Path(__file__).with_name('graphics_probe.html')
 CASES = {'webgpu': ('webgpu', ''), 'webgl': ('webgl', ''),
          'device-rejected': ('webgl', '&deny=device')}
 
@@ -34,8 +36,9 @@ def asset(dist, url):
     return None
 
 
-def run_case(dist, executable, case, timeout):
+def run_case(dist, executable, case, timeout, angle, preflight=False):
     expected, query = CASES[case]
+    expected_stages = PROBE_STAGES if preflight else STAGES
     result = queue.Queue()
     requested = set()
 
@@ -44,12 +47,15 @@ def run_case(dist, executable, case, timeout):
             pass
 
         def do_GET(self):
-            target = asset(dist, self.path)
+            if preflight:
+                target = PROBE_PAGE if urlsplit(self.path).path == "/graphics-probe.html" else None
+            else:
+                target = asset(dist, self.path)
             if not target or not target.is_file():
                 result.put({'ok': False, 'detail': 'unexpected/missing asset: ' + self.path})
                 self.send_error(404)
                 return
-            requested.add(target.relative_to(dist).as_posix())
+            requested.add("graphics-probe.html" if preflight else target.relative_to(dist).as_posix())
             self.send_response(200)
             self.send_header('Content-Type', {'.html':'text/html; charset=utf-8', '.js':'text/javascript',
                                                '.wasm':'application/wasm'}[target.suffix])
@@ -79,14 +85,17 @@ def run_case(dist, executable, case, timeout):
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server, tempfile.TemporaryDirectory() as tmp:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        url = f'http://127.0.0.1:{server.server_port}/smoke.html?report=1&backend={expected}{query}'
-        # Chrome on the hosted Ubuntu runner includes SwiftShader for both WebGPU/Dawn and ANGLE.
+        page = 'graphics-probe.html' if preflight else 'smoke.html'
+        url = f'http://127.0.0.1:{server.server_port}/{page}?report=1&backend={expected}{query}'
+        # Use the same software Vulkan compositor for Dawn and ANGLE. The default ANGLE GL
+        # path can fail to share WebGPU canvas textures in headless Chromium.
         # Block name resolution for external domains, and don't open the game/launcher URL.
         cmd = [executable, '--headless=new', '--no-first-run', '--disable-background-networking',
                '--disable-extensions', '--no-default-browser-check', '--disable-dev-shm-usage',
                '--no-proxy-server', '--host-resolver-rules=EXCLUDE 127.0.0.1, EXCLUDE localhost, MAP * ~NOTFOUND',
-               '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
-               '--enable-features=Vulkan', '--use-vulkan=swiftshader',
+               '--enable-unsafe-webgpu', '--use-angle='+angle, '--enable-unsafe-swiftshader',
+               '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--ignore-gpu-blocklist',
+               *(['--disable-vulkan-surface'] if angle == 'vulkan' else []),
                '--user-data-dir=' + tmp + '/profile', url]
         log = Path(tmp) / 'chrome.log'
         with log.open('wb') as out:
@@ -102,11 +111,11 @@ def run_case(dist, executable, case, timeout):
                         continue
                     if not isinstance(message, dict) or message.get('ok') is not True:
                         raise RuntimeError(f'{case}: {message}')
-                    if message.get('stages') != STAGES or not message.get('detail', '').startswith(expected + ':'):
+                    if message.get('stages') != expected_stages or not message.get('detail', '').startswith(expected + ':'):
                         raise RuntimeError(f'{case}: wrong outcome {message}')
-                    if 'pkg/open_unleashed_bg.wasm' not in requested:
+                    if not preflight and 'pkg/open_unleashed_bg.wasm' not in requested:
                         raise RuntimeError(f'{case}: packaged WASM not loaded')
-                    print(f'{case}: PASS; {message["detail"]}; {", ".join(STAGES)}', flush=True)
+                    print(f'{case}: PASS; {message["detail"]}; {", ".join(expected_stages)}', flush=True)
                     break
                 else:
                     raise RuntimeError(f'{case}: timed out after {timeout} seconds; loaded {sorted(requested)}')
@@ -129,12 +138,33 @@ def run_case(dist, executable, case, timeout):
                 worker.join()
 
 
+def select_software_angle(dist, browser, selected, preference):
+    candidates = ('vulkan', 'swiftshader') if preference == 'auto' else (preference,)
+    # Distinct Chromium builds need different ANGLE compositors on the same runner. Choose
+    # only on independent JavaScript graphics preflight; no product failure gets a retry.
+    backends = (['webgpu'] if 'webgpu' in selected or 'device-rejected' in selected else [])
+    if 'webgl' in selected or 'device-rejected' in selected:
+        backends.append('webgl')
+    failures = []
+    for angle in candidates:
+        try:
+            for backend in backends:
+                print(f'Preflight {angle} / {backend}', flush=True)
+                run_case(dist, browser, backend, 20, angle, preflight=True)
+            print(f'Using software compositor: {angle}', flush=True)
+            return angle
+        except RuntimeError as err:
+            failures.append(f'{angle}: {err}')
+    raise RuntimeError('No software compositor passed independent preflight: ' + '; '.join(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dist', type=Path, default=Path('dist'))
     parser.add_argument('--browser', default=shutil.which('google-chrome') or shutil.which('chromium'))
     parser.add_argument('--case', choices=list(CASES), action='append')
     parser.add_argument('--timeout', type=int, default=180)
+    parser.add_argument('--software-angle', choices=('auto', 'vulkan', 'swiftshader'), default='auto')
     args = parser.parse_args()
     if not args.browser:
         parser.error('install Chrome/Chromium with SwiftShader or supply --browser')
@@ -142,8 +172,11 @@ def main():
     for name in ['smoke.html', 'pkg/open_unleashed.js', 'pkg/open_unleashed_bg.wasm']:
         if not (dist / name).is_file():
             parser.error('missing built distribution file: ' + name)
-    for case in args.case or CASES:
-        run_case(dist, args.browser, case, args.timeout)
+    selected = args.case or list(CASES)
+    angle = select_software_angle(dist, args.browser, selected, args.software_angle)
+    # Once selected, never retry a product failure via another profile.
+    for case in selected:
+        run_case(dist, args.browser, case, args.timeout, angle)
 
 
 if __name__ == '__main__':

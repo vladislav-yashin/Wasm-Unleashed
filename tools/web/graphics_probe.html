@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Headless compositor preflight</title>
+<link rel="icon" href="data:,">
+<canvas width="96" height="64"></canvas>
+<script type="module">
+const backend = new URLSearchParams(location.search).get("backend");
+const canvas = document.querySelector("canvas");
+let sent = false;
+function report(ok, detail) {
+  if (sent) return;
+  sent = true;
+  fetch("/smoke-result", {method:"POST", body:JSON.stringify({ok, detail, stages:ok ? ["probe"] : []})});
+}
+function fatal(e) { report(false, String(e)); }
+addEventListener("error", e => fatal(e.message));
+addEventListener("unhandledrejection", e => fatal(e.reason));
+canvas.addEventListener("webglcontextlost", () => fatal("preflight WebGL context lost"));
+try {
+  let draw, device;
+  if (backend === "webgpu") {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("preflight no WebGPU adapter");
+    device = await adapter.requestDevice();
+    device.addEventListener("uncapturederror", e => fatal(e.error.message));
+    device.lost.then(info => fatal("preflight device lost: " + info.reason));
+    const ctx = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    const module = device.createShaderModule({code:
+      "@vertex fn vs(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p,0,1); } " +
+      "@fragment fn fs() -> @location(0) vec4f { return vec4f(0.9,0.2,0.1,1); }"});
+    const pipeline = device.createRenderPipeline({layout:"auto", vertex:{module,entryPoint:"vs",
+      buffers:[{arrayStride:8,attributes:[{shaderLocation:0,offset:0,format:"float32x2"}]}]},
+      fragment:{module,entryPoint:"fs",targets:[{format}]}});
+    // Exercise buffer mapping as well as a composited, visible canvas.
+    const vertices = device.createBuffer({size:24,usage:GPUBufferUsage.VERTEX,mappedAtCreation:true});
+    new Float32Array(vertices.getMappedRange()).set([-0.8,-0.8,0.8,-0.8,0,0.8]); vertices.unmap();
+    draw = () => {
+      ctx.configure({device,format});
+      const enc = device.createCommandEncoder();
+      const p = enc.beginRenderPass({colorAttachments:[{view:ctx.getCurrentTexture().createView(),
+        clearValue:[0.1,0.3,0.4,1],loadOp:"clear",storeOp:"store"}]});
+      p.setPipeline(pipeline); p.setVertexBuffer(0,vertices); p.draw(3); p.end();
+      device.queue.submit([enc.finish()]);
+    };
+  } else {
+    const gl = canvas.getContext("webgl2");
+    if (!gl) throw new Error("preflight no WebGL2 context");
+    draw = () => {
+      gl.disable(gl.SCISSOR_TEST); gl.clearColor(0.1,0.3,0.4,1); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.SCISSOR_TEST); gl.scissor(0,0,canvas.width/2,canvas.height/2);
+      gl.clearColor(0.9,0.2,0.1,1); gl.clear(gl.COLOR_BUFFER_BIT); gl.flush();
+    };
+  }
+  const sample = document.createElement("canvas"); sample.width = 32; sample.height = 24;
+  const read = sample.getContext("2d", {willReadFrequently:true});
+  for (const [w,h] of [[96,64],[160,96]]) {
+    canvas.width=w; canvas.height=h; draw();
+    read.drawImage(canvas,0,0,sample.width,sample.height);
+    const data=read.getImageData(0,0,sample.width,sample.height).data;
+    let distinct=0;
+    for(let i=4;i<data.length;i+=4) if(data[i+3] && Math.abs(data[i]-data[0]) > 50) distinct++;
+    if(distinct<20) throw new Error("preflight no visible composited geometry");
+    if(device) await device.queue.onSubmittedWorkDone();
+    await new Promise(resolve=>setTimeout(resolve,30));
+  }
+  await new Promise(resolve=>setTimeout(resolve,100));
+  report(true, backend + ": compositor can draw and resize");
+} catch (error) { fatal(error); }
+</script>

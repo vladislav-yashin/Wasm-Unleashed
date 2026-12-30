@@ -218,10 +218,10 @@ pub fn resize(window: &Window) {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function nfsSmoke(){return location.pathname.endsWith('/smoke.html')} export function nfsSmokeFrame(stage){return globalThis.nfsSmokeFrame(stage)} export function nfsSmokeDone(backend,label){globalThis.nfsSmokeDone?.(backend,label)}")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function nfsSmoke(){return location.pathname.endsWith('/smoke.html')} export function nfsSmokeFrame(stage,hdr,dirt){return globalThis.nfsSmokeFrame(stage,hdr,dirt)} export function nfsSmokeDone(backend,label){globalThis.nfsSmokeDone?.(backend,label)}")]
 extern "C" {
     fn nfsSmoke() -> bool;
-    fn nfsSmokeFrame(stage: &str) -> bool;
+    fn nfsSmokeFrame(stage: &str, hdr: bool, dirt: bool) -> bool;
     fn nfsSmokeDone(backend: &str, label: &str);
 }
 
@@ -243,8 +243,16 @@ async fn smoke_renderer(window: Arc<Window>) -> anyhow::Result<()> {
     // An actual draw using procedural source data; never mounts or loads a game installation.
     let mesh = renderer.upload_mesh(&MeshData::grid(6.0, 1.0));
     let material = renderer.create_material(MaterialDesc { cull_back: false, ..MaterialDesc::flat() });
+    // Give the HDR/bloom path a bright object too, so both a lit surface and the lens-dirt
+    // bloom can affect a real image instead of operating on a clear-only target.
+    let bright = renderer.upload_mesh(&MeshData::grid(1.0, 0.5));
     let scene = Scene {
-        items: vec![DrawItem { mesh, material, ..Default::default() }],
+        items: vec![
+            DrawItem { mesh, material, ..Default::default() },
+            DrawItem { mesh: bright, material, hdr_boost: 8.0,
+                transform: glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.1, 0.0)),
+                ..Default::default() },
+        ],
         clear_color: [0.07, 0.18, 0.35, 1.0],
         ..Default::default()
     };
@@ -260,6 +268,16 @@ async fn smoke_renderer(window: Arc<Window>) -> anyhow::Result<()> {
             "{stage}: exposed unsupported levels or HD textures");
         anyhow::ensure!(levels.any_on() == (caps.is_webgpu() && matches!(stage, "lite" | "enhanced")),
             "{stage}: preset ineffective on WebGPU or active on WebGL");
+        let resolved = levels.resolved();
+        let hdr = resolved.is_on(nfs_renderer::E7);
+        let dirt = resolved.is_on(nfs_renderer::E28);
+        if matches!(stage, "lite" | "enhanced") && caps.supports_level(nfs_renderer::E7, 1) {
+            anyhow::ensure!(hdr, "{stage}: supported HDR was not included");
+        }
+        if stage == "enhanced" && caps.supports_level(nfs_renderer::E28, 1) {
+            anyhow::ensure!(hdr && resolved.is_on(nfs_renderer::E10) && dirt,
+                "Enhanced omits supported HDR/bloom/lens dirt");
+        }
         let stored = web_write_profile(levels, !levels.any_on());
         let (after_reload, _) = web_start_profile(caps, Some(&stored));
         anyhow::ensure!(after_reload == levels, "{stage}: saved state does not round trip");
@@ -272,7 +290,7 @@ async fn smoke_renderer(window: Arc<Window>) -> anyhow::Result<()> {
         let mut visible = false;
         for _ in 0..4 {
             renderer.render(&scene, &camera)?;
-            visible = nfsSmokeFrame(stage);
+            visible = nfsSmokeFrame(stage, hdr, dirt);
             if visible { break; }
             nfs_platform::delay(40).await;
         }

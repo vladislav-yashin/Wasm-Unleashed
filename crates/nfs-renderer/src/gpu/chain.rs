@@ -24,6 +24,7 @@ pub(super) struct PostPasses {
     /// ENHANCEMENT E28: the generated lens dirt (built at first use)
     pub dirt: Option<crate::camfx::Dirt>,
     /// ENHANCEMENT E28: the dirt's mask being generated off the frame (started at the chain's first run)
+    #[cfg(not(target_arch = "wasm32"))]
     dirt_job: Option<std::thread::JoinHandle<Vec<f32>>>,
     /// PERF: the float images the passes above write the scene into, in turn (a pass reads the one the pass before it wrote and
     /// writes the other): two full-size images however many of the passes run
@@ -153,6 +154,7 @@ impl PostPasses {
     pub fn run(&mut self, cx: &mut PostCtx, plan: PostPlan, chain: &mut PostChain, scene: &wgpu::Texture, scene_view: &wgpu::TextureView) {
         // ENHANCEMENT E28: the dirt's mask is made on a thread from the first run on, so the frame that first needs it does
         // not generate it (it waits only for what is left)
+        #[cfg(not(target_arch = "wasm32"))]
         if self.dirt.is_none() && self.dirt_job.is_none() {
             self.dirt_job = Some(crate::camfx::Dirt::generate());
         }
@@ -203,6 +205,11 @@ impl PostPasses {
         if plan.bloom_level > 0 {
             // ENHANCEMENT E28: the last add through the lens dirt
             if plan.dirt && self.dirt.is_none() {
+                // Browsers cannot spawn a native thread. Generate once, only on the first frame
+                // actually using both bloom and dirt (never just because HDR was enabled).
+                #[cfg(target_arch = "wasm32")]
+                let mask = crate::camfx::generate_dirt(crate::camfx::DIRT_SIZE.0, crate::camfx::DIRT_SIZE.1);
+                #[cfg(not(target_arch = "wasm32"))]
                 let mask = match self.dirt_job.take().map(|j| j.join()) {
                     Some(Ok(mask)) => mask,
                     // the thread could not finish (it panicked): made here instead

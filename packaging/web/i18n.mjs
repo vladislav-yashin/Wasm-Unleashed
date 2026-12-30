@@ -12,6 +12,10 @@ const STORAGE_KEY = 'wasm-unleashed-locale';
 
 export const CATALOG = {
   en: {
+    "graphics.restart": "Restart with Original",
+    "graphics.restartHint": "Try without enhancements; saved graphics settings are not changed",
+    "graphics.safeOriginal": "Original (temporary)",
+    "graphics.safeHint": "Safe start: choose Original to remember it for next time.",
     "graphics.title": "Graphics preset",
     "graphics.original": "Original",
     "graphics.lite": "Lite",
@@ -80,6 +84,10 @@ export const CATALOG = {
     'error.contextLost': 'Graphics context lost. Reload the game to restore the saved profile.',
   },
   ru: {
+    "graphics.restart": "Перезапустить с оригинальной графикой",
+    "graphics.restartHint": "Запуск без улучшений; сохранённые настройки графики не изменятся",
+    "graphics.safeOriginal": "Оригинал (временно)",
+    "graphics.safeHint": "Безопасный запуск: выберите «Оригинал», чтобы сохранить его.",
     "graphics.title": "Настройки графики",
     "graphics.original": "Оригинал",
     "graphics.lite": "Лёгкие",
@@ -148,6 +156,10 @@ export const CATALOG = {
     'error.contextLost': 'Графический контекст потерян. Перезагрузите игру, чтобы восстановить сохранённый профиль.',
   },
   de: {
+    "graphics.restart": "Mit Originalgrafik neu starten",
+    "graphics.restartHint": "Ohne Verbesserungen starten; gespeicherte Grafikeinstellungen bleiben erhalten",
+    "graphics.safeOriginal": "Original (vorübergehend)",
+    "graphics.safeHint": "Sicherer Start: Original wählen, um es für das nächste Mal zu speichern.",
     "graphics.title": "Grafikprofil",
     "graphics.original": "Original",
     "graphics.lite": "Leicht",
@@ -216,6 +228,10 @@ export const CATALOG = {
     'error.contextLost': 'Grafikkontext verloren. Laden Sie das Spiel neu, um das gespeicherte Profil wiederherzustellen.',
   },
   fr: {
+    "graphics.restart": "Redémarrer avec les graphismes d’origine",
+    "graphics.restartHint": "Démarrer sans les améliorations ; les réglages enregistrés restent inchangés",
+    "graphics.safeOriginal": "Original (temporaire)",
+    "graphics.safeHint": "Démarrage sûr : choisissez Original pour conserver ce réglage.",
     "graphics.title": "Profil graphique",
     "graphics.original": "Original",
     "graphics.lite": "Léger",
@@ -284,6 +300,10 @@ export const CATALOG = {
     'error.contextLost': 'Contexte graphique perdu. Rechargez le jeu pour restaurer le profil enregistré.',
   },
   it: {
+    "graphics.restart": "Riavvia con grafica originale",
+    "graphics.restartHint": "Avvia senza miglioramenti; le impostazioni grafiche salvate restano invariate",
+    "graphics.safeOriginal": "Originale (temporaneo)",
+    "graphics.safeHint": "Avvio sicuro: seleziona Originale per salvare questa scelta.",
     "graphics.title": "Profilo grafico",
     "graphics.original": "Originale",
     "graphics.lite": "Leggero",
@@ -352,6 +372,10 @@ export const CATALOG = {
     'error.contextLost': 'Contesto grafico perso. Ricarica il gioco per ripristinare il profilo salvato.',
   },
   es: {
+    "graphics.restart": "Reiniciar con gráficos originales",
+    "graphics.restartHint": "Iniciar sin mejoras; se conservan los ajustes gráficos guardados",
+    "graphics.safeOriginal": "Original (temporal)",
+    "graphics.safeHint": "Inicio seguro: elige Original para guardar esta opción.",
     "graphics.title": "Perfil gráfico",
     "graphics.original": "Original",
     "graphics.lite": "Ligero",

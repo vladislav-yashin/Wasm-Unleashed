@@ -1,5 +1,5 @@
 import './controls.mjs';
-import { installGraphics } from './graphics.mjs';
+import { installGraphics, usesRecovery, recoveryUrl, normalUrl } from './graphics.mjs';
 import { enterFullscreen, requestLaunchFullscreen } from './fullscreen.mjs';
 import { AssetSource } from './assets.mjs';
 import { discoverMods, applyMods } from './mods.mjs';
@@ -25,7 +25,7 @@ apply();
 let trackProgress = 0;
 globalThis.nfsTrackProgress = () => trackProgress;
 globalThis.nfsTrackScreen = active => {
-  if (!active) return;
+  if (!active || recovery) return;
   loader.hidden = true;
   loader.setAttribute('aria-busy', 'false');
 };
@@ -35,7 +35,7 @@ language.onchange = () => { setLocale(language.value); };
 globalThis.nfsGraphics = installGraphics(document.querySelector('#graphics-preset'),
   document.querySelector('#graphics-status'), t, {
     // Recovery for a device that cannot start with its previous choice. The saved profile is preserved.
-    originalOnce: new URLSearchParams(location.search).get('graphics') === 'original',
+    originalOnce: usesRecovery(location.href),
   });
 onLocaleChange(() => globalThis.nfsGraphics.refresh());
 // The render scale is the shell's own setting: the game reads it when it sizes its surface, so it
@@ -103,15 +103,18 @@ let rejectReady;
 const count = document.querySelector('#loading-count');
 const percent = document.querySelector('#loading-percent');
 const details = document.querySelector('#loading-details');
+const restartOriginal = document.querySelector('#restart-original');
 const errorText = document.querySelector('#loading-error');
 const steps = [...document.querySelectorAll('[data-step]')];
 function showLoading(stage, key, { compact = false } = {}) {
+  if (recovery) return;
   loader.dataset.presentation = compact ? 'compact' : 'startup';
   loader.setAttribute('aria-labelledby', compact ? 'status' : 'loading-title');
   loader.hidden = false;
   loader.dataset.state = 'loading';
   loader.setAttribute('aria-busy', 'true');
   details.hidden = true;
+  restartOriginal.hidden = true;
   details.open = false;
   errorText.textContent = '';
   start.hidden = true;
@@ -129,12 +132,14 @@ function showLoading(stage, key, { compact = false } = {}) {
   say(status, message(key));
 }
 function showProgress(done, total) {
+  if (recovery) return;
   progress.max = Math.max(total, 1);
   progress.value = done;
   percent.textContent = `${total ? Math.floor(done / total * 100) : 0}%`;
   say(count, message('loading.prepared', {done, total}));
 }
 function finishLoading() {
+  if (recovery) return;
   loader.hidden = true;
   loader.setAttribute('aria-busy', 'false');
   document.querySelector('canvas')?.focus();
@@ -155,6 +160,8 @@ function waitForGame() {
   });
 }
 const report = (error, {compact = false} = {}) => {
+  // Late resource callbacks must not cover an error requiring a full restart.
+  if (compact && recovery) return;
   const failure = error instanceof Error ? error : new Error(String(error));
   loadingFailure = failure;
   rejectReady?.(failure);
@@ -176,10 +183,12 @@ const report = (error, {compact = false} = {}) => {
   modSettings.disabled = recovery || !!retryResources;
   loader.hidden = false;
   say(start, () => t(recovery ? 'action.reload' : 'action.retry'));
+  // Even a failure before the canvas or renderer exists can be retried without a stored preset.
+  restartOriginal.hidden = compact;
   if (recovery) flush();
   start.focus();
 };
-globalThis.nfsFatal = text => report(new Error(text));
+globalThis.nfsFatal = text => { recovery = true; report(new Error(text)); };
 window.addEventListener('unhandledrejection', event => report(event.reason));
 window.addEventListener('error', event => report(event.error || event.message));
 let timer;
@@ -268,6 +277,7 @@ async function launch({ gesture = false } = {}) {
     showLoading('engine', 'loading.engine');
     if (!initialized) {
       const prepared = await engine;
+      if (recovery) return;
       if (prepared.error) throw prepared.error;
       const [{ default: init }, module] = prepared.value;
       await init({module_or_path: module});
@@ -276,10 +286,24 @@ async function launch({ gesture = false } = {}) {
     }
     await waitForGame();
     finishLoading();
+    // Keep the flag during any failed start. A healthy start has now consumed this one-shot
+    // override: a later regular Start/Reload restores the stored choice unless the user changes it.
+    if (!recovery && usesRecovery(location.href)) {
+      try { history.replaceState(history.state, '', normalUrl(location.href)); } catch { /* embed */ }
+    }
   } catch (error) { report(error); }
   finally { launching = false; start.disabled = false; }
 }
 start.addEventListener('click', () => { void launch({gesture:true}); });
+restartOriginal.addEventListener('click', async () => {
+  restartOriginal.disabled = true;
+  try { await flush(); }
+  finally {
+    const target = recoveryUrl(location.href);
+    if (target === location.href) location.reload();
+    else location.replace(target);
+  }
+});
 document.querySelector('#fullscreen').onclick = async () => {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
