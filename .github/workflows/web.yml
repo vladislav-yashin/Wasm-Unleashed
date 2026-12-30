@@ -71,6 +71,55 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  relay-pr:
+    name: Build and smoke-test relay (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build relay without publishing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/web/relay.Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: wasm-unleashed-relay:pr-check
+          cache-from: type=gha,scope=relay
+
+      - name: Smoke test local relay
+        run: |
+          set -euo pipefail
+          name="open-unleashed-relay-pr-${GITHUB_RUN_ID}"
+          cleanup() { docker rm --force "$name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          docker run --detach --name "$name" \
+            --network none \
+            --read-only \
+            --security-opt no-new-privileges:true \
+            wasm-unleashed-relay:pr-check >/dev/null
+
+          for _ in $(seq 1 30); do
+            if docker exec "$name" wget -q -T 2 -O /dev/null http://127.0.0.1:8090/healthz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$name" >&2 || true
+          exit 1
+
   image:
     name: Build and push image
     needs: web
