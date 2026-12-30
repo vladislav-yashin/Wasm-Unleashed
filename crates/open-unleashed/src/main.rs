@@ -527,7 +527,7 @@ fn run() -> Result<()> {
     // over the default — and the mode (`NFS_ENH=off` is the hard original: no front-end additions)
     #[cfg(not(target_arch = "wasm32"))]
     let (mut enh, enh_mode) = nfs_game::enhanced::load();
-    // The browser uses the original graphics pipeline and the shell's render scale.
+    // The browser starts original; only the selected real adapter may offer enhancements.
     #[cfg(target_arch = "wasm32")]
     let (mut enh, enh_mode) = (nfs_renderer::Enhancements::ORIGINAL, nfs_game::enhanced::Mode::HardOriginal);
     // the previous start died = safe mode (`guard::begin`, run at the top: the plain GPU device); here also every enhancement off,
@@ -555,6 +555,7 @@ fn run() -> Result<()> {
         };
         nfs_renderer::set_hd_textures(state);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     nfs_game::enhanced::init(enh_mode);
     // ENH-VIEW: the last run ended in the original-look view (the `0` key / the panel's «графика» row): start in it, the player's
     // levels kept for the way back (not in safe mode, which shows the original anyway, and not for an all-off set, which has no view)
@@ -719,7 +720,7 @@ fn run() -> Result<()> {
         audio_settings.front_end_defaults();
     }
     // `FEStrings.loc` / `hud.loc` in the current language (0x4E04F0, 0x41E170)
-    let fe_strings = if nfs_game::enhanced::enabled() { nfs_game::enhanced::with_extras(nfs_game::layout::load_strings(&paths)) } else { nfs_game::layout::load_strings(&paths) };
+    let fe_strings = if cfg!(target_arch = "wasm32") || nfs_game::enhanced::enabled() { nfs_game::enhanced::with_extras(nfs_game::layout::load_strings(&paths)) } else { nfs_game::layout::load_strings(&paths) };
     // `Replay_begin` 0x413CF0 copies the whole saved block back over `0x6573E8` (0x413DCF) and
     // restores only the machine-local options after it, so `SKILL`, `COPS` and `DAMAGE` come from
     // the replay. *(Until the audit of 2026-09-26 `--replay` took all three from the registry.)*

@@ -1,4 +1,5 @@
 import './controls.mjs';
+import { installGraphics } from './graphics.mjs';
 import { enterFullscreen, requestLaunchFullscreen } from './fullscreen.mjs';
 import { AssetSource } from './assets.mjs';
 import { discoverMods, applyMods } from './mods.mjs';
@@ -31,6 +32,12 @@ globalThis.nfsTrackScreen = active => {
 const language = document.querySelector('#language');
 language.value = getLocale();
 language.onchange = () => { setLocale(language.value); };
+globalThis.nfsGraphics = installGraphics(document.querySelector('#graphics-preset'),
+  document.querySelector('#graphics-status'), t, {
+    // Recovery for a device that cannot start with its previous choice. The saved profile is preserved.
+    originalOnce: new URLSearchParams(location.search).get('graphics') === 'original',
+  });
+onLocaleChange(() => globalThis.nfsGraphics.refresh());
 // The render scale is the shell's own setting: the game reads it when it sizes its surface, so it
 // applies from the next frame on, before or after Start.
 const renderScale = document.querySelector('#render-scale');

@@ -21,6 +21,8 @@ impl App {
             if let Some(window) = &self.window { window.request_redraw(); }
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(preset) = crate::web::graphics_command() { self.apply_web_preset(preset); }
         // the encode / submit / present of each frame on a render thread of its own (`nfs-renderer`'s
         // `front.rs`), from the first live frame on: `NFS_RENDER_THREAD=1` on (default off: on a
         // 120 Hz vsync-bound machine it adds frame-time jitter and gains nothing, `RE/notes/PERF.md` PH)

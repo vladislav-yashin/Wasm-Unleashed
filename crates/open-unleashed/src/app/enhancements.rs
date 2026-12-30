@@ -55,17 +55,26 @@ impl App {
             });
         }
         let i = Self::enh_index(name)?;
-        let ids = enhanced::level_ids(i);
-        // ENHANCEMENT ENH-UPSCALER: the upscaler row lists the backends this platform has
-        if i == nfs_renderer::E38.0 as usize {
-            return Some((nfs_renderer::upscaler_choices().iter().position(|&c| c == p.level(nfs_renderer::E38)).unwrap_or(0), ids));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (order, ids) = enhanced::web_choices(i)?;
+            let shown = p.shown_level(EnhancementSwitch(i as u8));
+            Some((order.iter().position(|&l| l == shown).unwrap_or(0), ids))
         }
-        // ENHANCEMENT E33: the row is on / off where the display does EDR, otherwise it only says «недоступно»
-        if i == nfs_renderer::E33.0 as usize {
-            return Some(if self.enh_edr_available() { ((p.level(nfs_renderer::E33) as usize).min(1), &ids[..2]) } else { (0, &ids[2..3]) });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ids = enhanced::level_ids(i);
+            // ENHANCEMENT ENH-UPSCALER: the upscaler row lists the backends this platform has
+            if i == nfs_renderer::E38.0 as usize {
+                return Some((nfs_renderer::upscaler_choices().iter().position(|&c| c == p.level(nfs_renderer::E38)).unwrap_or(0), ids));
+            }
+            // ENHANCEMENT E33: the row is on / off where the display does EDR, otherwise it only says «недоступно»
+            if i == nfs_renderer::E33.0 as usize {
+                return Some(if self.enh_edr_available() { ((p.level(nfs_renderer::E33) as usize).min(1), &ids[..2]) } else { (0, &ids[2..3]) });
+            }
+            // (E9-LITE: the row's place of the level, `combo_levels`: the sun shadows list «light», stored 3, first)
+            Some((nfs_renderer::level_rank(EnhancementSwitch(i as u8), p.shown_level(EnhancementSwitch(i as u8))), ids))
         }
-        // (E9-LITE: the row's place of the level, `combo_levels`: the sun shadows list «light», stored 3, first)
-        Some((nfs_renderer::level_rank(EnhancementSwitch(i as u8), p.shown_level(EnhancementSwitch(i as u8))), ids))
     }
 
     /// ENH-VIEW: the player's own set — the one the original-look view keeps aside, else the one on the screen.
@@ -74,6 +83,7 @@ impl App {
     }
 
     /// ENHANCEMENT E33: the display does extended-range output.
+    #[cfg(not(target_arch = "wasm32"))]
     fn enh_edr_available(&self) -> bool {
         self.renderer.as_ref().is_some_and(|r| r.edr_available())
     }
@@ -111,38 +121,51 @@ impl App {
         if p.blocked(ENHANCEMENT_REGISTRY[i].token).is_some() {
             return true;
         }
-        // ENHANCEMENT ENH-UPSCALER: the choice of the backend; a backend chosen for the first time takes its default scale
-        if i == nfs_renderer::E38.0 as usize {
-            let choices = nfs_renderer::upscaler_choices();
-            let cur = choices.iter().position(|&c| c == p.level(nfs_renderer::E38)).unwrap_or(0) as i32;
-            let to = choices[(cur + delta).rem_euclid(choices.len() as i32) as usize];
-            let mut e = p;
-            e.set_level(nfs_renderer::E38, to);
-            if to == nfs_renderer::UP_METALFX && e.level(nfs_renderer::E34) == 0 {
-                e.set_level(nfs_renderer::E34, 2);
-            }
-            if to == nfs_renderer::UP_FSR && e.level(nfs_renderer::E37) == 0 {
-                e.set_level(nfs_renderer::E37, 2);
-            }
-            self.enh_apply(e);
-            return true;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some((order, _)) = enhanced::web_choices(i) else { return true };
+            let sw = EnhancementSwitch(i as u8);
+            let pos = order.iter().position(|&l| l == p.level(sw)).unwrap_or(0) as i32;
+            let mut next = p;
+            next.set_level(sw, order[(pos + delta).rem_euclid(order.len() as i32) as usize]);
+            self.enh_apply(next);
+            true
         }
-        let s = EnhancementSwitch(i as u8);
-        let mut n = ENHANCEMENT_REGISTRY[i].levels.len() as i32;
-        // ENHANCEMENT E33: two choices (the third caption is the «недоступно» row), none on a display without EDR
-        if i == nfs_renderer::E33.0 as usize {
-            if !self.enh_edr_available() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // ENHANCEMENT ENH-UPSCALER: the choice of the backend; a backend chosen for the first time takes its default scale
+            if i == nfs_renderer::E38.0 as usize {
+                let choices = nfs_renderer::upscaler_choices();
+                let cur = choices.iter().position(|&c| c == p.level(nfs_renderer::E38)).unwrap_or(0) as i32;
+                let to = choices[(cur + delta).rem_euclid(choices.len() as i32) as usize];
+                let mut e = p;
+                e.set_level(nfs_renderer::E38, to);
+                if to == nfs_renderer::UP_METALFX && e.level(nfs_renderer::E34) == 0 {
+                    e.set_level(nfs_renderer::E34, 2);
+                }
+                if to == nfs_renderer::UP_FSR && e.level(nfs_renderer::E37) == 0 {
+                    e.set_level(nfs_renderer::E37, 2);
+                }
+                self.enh_apply(e);
                 return true;
             }
-            n = 2;
+            let s = EnhancementSwitch(i as u8);
+            let mut n = ENHANCEMENT_REGISTRY[i].levels.len() as i32;
+            // ENHANCEMENT E33: two choices (the third caption is the «недоступно» row), none on a display without EDR
+            if i == nfs_renderer::E33.0 as usize {
+                if !self.enh_edr_available() {
+                    return true;
+                }
+                n = 2;
+            }
+            // (E9-LITE: the step moves along the combo's order, `combo_levels`, not the stored numbers)
+            let order = nfs_renderer::combo_levels(i);
+            let n = n.min(order.len() as i32);
+            let mut e = p;
+            e.set_level(s, order[(nfs_renderer::level_rank(s, p.level(s)) as i32 + delta).rem_euclid(n) as usize]);
+            self.enh_apply(e);
+            true
         }
-        // (E9-LITE: the step moves along the combo's order, `combo_levels`, not the stored numbers)
-        let order = nfs_renderer::combo_levels(i);
-        let n = n.min(order.len() as i32);
-        let mut e = p;
-        e.set_level(s, order[(nfs_renderer::level_rank(s, p.level(s)) as i32 + delta).rem_euclid(n) as usize]);
-        self.enh_apply(e);
-        true
     }
 
     /// Take a new set the player chose (the panel's rows and buttons): the renderer gets it through its command
@@ -159,14 +182,31 @@ impl App {
 
     /// Show a set; `save` stores it (a player's choice) or not (the A/B view).
     pub(crate) fn enh_set(&mut self, e: Enhancements, save: bool) {
+        #[cfg(target_arch = "wasm32")]
+        let e = {
+            let Some(caps) = enhanced::web_caps().filter(|caps| caps.is_webgpu()) else { return };
+            let e = caps.sanitize(e);
+            // An explicit choice can end A/B even when its pixels didn't change.
+            if save { crate::web::save_graphics(e, false); }
+            crate::web::graphics_report(caps, e);
+            e
+        };
         if e == self.enh {
+            #[cfg(target_arch = "wasm32")]
+            if save {
+                self.enh_panel_dirty |= enhanced::set_panel_state(self.enh_player());
+                self.bind_lists();
+            }
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        { self.enh_live_dirty |= self.enh.level(nfs_renderer::E42) != e.level(nfs_renderer::E42); }
         self.enh = e;
         // ENHANCEMENT ENH-AUTO: the player chose (or looked at) a set: no measured choice replaces it any more
         self.enh_auto_pending = false;
         // ENHANCEMENT ENH-LIVETEX: the twins the new levels need are checked from the next frame on
-        self.enh_live_dirty = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.enh_live_dirty = true; }
         // ENHANCEMENT ENH-UPSCALER: the panel is generated from the set (settings rows of the chosen upscaler, inactive rows); when
         // its lines changed it is rebuilt at the start of the next frame (`enh_panel_refresh`), not inside the click that did it
         if enhanced::set_panel_state(self.enh_stash.unwrap_or(e)) {
@@ -175,6 +215,7 @@ impl App {
         if let Some(r) = self.renderer.as_mut() {
             r.set_enhancements(e);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if save {
             enhanced::save(&e, false);
             crate::guard::clear_safe();
@@ -278,11 +319,24 @@ impl App {
         if self.enh_mode == Mode::HardOriginal {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let (show, stash) = enhanced::ab_toggle(self.enh, self.enh_stash);
+        #[cfg(target_arch = "wasm32")]
+        let (show, stash) = {
+            let Some(caps) = enhanced::web_caps().filter(|c| c.is_webgpu()) else { return };
+            if self.enh.any_on() {
+                (Enhancements::ORIGINAL, Some(self.enh))
+            } else {
+                (caps.sanitize(self.enh_stash.unwrap_or_else(|| enhanced::WebPreset::Lite.levels(caps))), None)
+            }
+        };
         self.enh_stash = stash;
         // PORT-DEVIATION D63: the message says what the press left on the screen
         self.panel_toast(show.any_on(), false);
         self.enh_set(show, false);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::save_graphics(self.enh_player(), self.enh_stash.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
         if !enhanced::env_chosen() && !crate::guard::safe() {
             enhanced::save(&self.enh_player(), self.enh_stash.is_some() && !self.enh.any_on());
         }
@@ -300,7 +354,10 @@ impl App {
         } else if cb == enhanced::CB_LITE {
             self.enh_all_lite();
         } else if cb == enhanced::CB_AUTO {
+            #[cfg(not(target_arch = "wasm32"))]
             self.enh_auto_reference(event_loop);
+            #[cfg(target_arch = "wasm32")]
+            let _ = event_loop;
         } else if let Some(page) = cb.strip_prefix(enhanced::CB_PAGE).and_then(|n| n.parse::<usize>().ok()) {
             let file = enhanced::page_name(page.saturating_sub(1));
             if let (Some(l), Some(r)) = (self.fe.layout_preview.as_mut(), self.renderer.as_mut()) {
@@ -310,19 +367,36 @@ impl App {
         }
     }
 
+    /// One policy for both the browser toolbar and the in-game preset buttons.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn apply_web_preset(&mut self, choice: enhanced::WebPreset) {
+        if let Some(caps) = enhanced::web_caps().filter(|caps| caps.is_webgpu()) {
+            self.enh_apply(choice.levels(caps));
+        }
+    }
+
     /// The menu's «как в оригинале».
     pub(crate) fn enh_all_original(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.enh_apply(Enhancements::ORIGINAL);
+        #[cfg(target_arch = "wasm32")]
+        self.apply_web_preset(enhanced::WebPreset::Original);
     }
 
     /// ENH-LITE: the menu's «лёгкий» — the light preset (`Enhancements::lite`).
     pub(crate) fn enh_all_lite(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.enh_apply(Enhancements::lite());
+        #[cfg(target_arch = "wasm32")]
+        self.apply_web_preset(enhanced::WebPreset::Lite);
     }
 
 
     /// The menu's «по умолчанию»: every entry at its default level.
     pub(crate) fn enh_all_defaults(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.enh_apply(Enhancements::all());
+        #[cfg(target_arch = "wasm32")]
+        self.apply_web_preset(enhanced::WebPreset::Enhanced);
     }
 }

@@ -213,7 +213,11 @@ pub fn with_extras(mut s: Strings) -> Strings {
     put(STR_NONE_YET, "no enhancements yet", "улучшений пока нет");
     put(STR_HINT, "switched live", "действуют сразу");
     put(STR_ENTRY, "enhancements", "улучшения");
-    put(STR_DEFAULTS, "defaults", "по умолчанию");
+    if cfg!(target_arch = "wasm32") {
+        put(STR_DEFAULTS, "enhanced", "улучшенные");
+    } else {
+        put(STR_DEFAULTS, "defaults", "по умолчанию");
+    }
     put(STR_LITE, "light", "легкий"); // no "ё" in the front end's font (it drew as ","), so the button reads «легкий»
     put(STR_AUTO, "auto", "авто");
     put(STR_AUTO_NOTICE, "Graphics settings chosen for this computer.", "Настройки графики подобраны под этот компьютер.");

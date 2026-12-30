@@ -1393,26 +1393,43 @@ impl LayoutScreen {
         // Both only when the front-end additions exist in this run (`enhanced::enabled`); without
         // them this is the original's loader, unchanged.
         let own = crate::enhanced::enabled().then(|| crate::enhanced::is_screen(name)).unwrap_or(false);
-        let path = if own {
-            let rd = crate::enhanced::layouts_dir(paths).ok_or_else(|| anyhow::anyhow!("no enhanced/layouts directory"))?;
-            // every page of the screen is the one file
-            let own_file = format!("{}.lay", crate::enhanced::SCREEN);
-            GamePaths::find_file(&rd, &own_file).ok_or_else(|| anyhow::anyhow!("no layout {own_file} in {}", rd.display()))?
+        let mut text: String = if own {
+            Self::enhancement_layout(paths, "enhancements.lay")
+                .ok_or_else(|| anyhow::anyhow!("missing port enhancement layout"))?
         } else {
-            GamePaths::find_file(&dir, &file).ok_or_else(|| anyhow::anyhow!("no layout {file} in {}", dir.display()))?
+            let path = GamePaths::find_file(&dir, &file).ok_or_else(|| anyhow::anyhow!("no layout {file} in {}", dir.display()))?;
+            nfs_platform::fs::read(path)?.iter().map(|&b| nfs_formats::locale::cp1252(b)).collect()
         };
-        let bytes = nfs_platform::fs::read(&path)?;
-        let mut text: String = bytes.iter().map(|&b| nfs_formats::locale::cp1252(b)).collect();
         if crate::enhanced::enabled() {
             if own {
                 text = crate::enhanced::with_rows(&text, &crate::enhanced::generated_rows(crate::enhanced::page_of(name).unwrap_or(0)));
-            } else if let Some(entry) = crate::enhanced::splice_file(name).and_then(|f| crate::enhanced::layouts_dir(paths).and_then(|d| nfs_platform::fs::read_to_string(d.join(f)).ok())) {
+            } else if let Some(entry) = crate::enhanced::splice_file(name).and_then(|f| Self::enhancement_layout(paths, f)) {
                 // the third graphics sub-tab: its button into `GraphicsTabs.lay`, its panel into `graphics.lay`
                 text.push('\n');
                 text.push_str(&entry);
             }
         }
         Ok(text)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enhancement_layout(paths: &GamePaths, name: &str) -> Option<String> {
+        let path = GamePaths::find_file(&crate::enhanced::layouts_dir(paths)?, name)?;
+        let bytes = nfs_platform::fs::read(path).ok()?;
+        Some(bytes.iter().map(|&b| nfs_formats::locale::cp1252(b)).collect())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn enhancement_layout(_: &GamePaths, name: &str) -> Option<String> {
+        const PANEL: &str = include_str!("../../../enhanced/layouts/enhancements.lay");
+        Some(match name {
+            // The desktop GPU benchmark runs a blocking reference race; don't offer it in the browser.
+            "enhancements.lay" => PANEL.split("[section.").filter(|section| !section.lines()
+                .any(|line| line.trim() == "name=ID_ENHAUTOBUTTON")).collect::<Vec<_>>().join("[section."),
+            "graphics_entry.lay" => include_str!("../../../enhanced/layouts/graphics_entry.lay").to_owned(),
+            "graphicstabs_entry.lay" => include_str!("../../../enhanced/layouts/graphicstabs_entry.lay").to_owned(),
+            _ => return None,
+        })
     }
 
     fn build_one(r: &mut Renderer, paths: &GamePaths, name: &str, layout: Layout, controls: Arc<ControlLibrary>, fe_strings: Arc<Strings>) -> anyhow::Result<Self> {

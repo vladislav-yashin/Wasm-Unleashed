@@ -17,6 +17,30 @@ pub fn start() {
     if nfsSmoke() { smoke(); return; }
     if let Err(error) = run() { wasm_bindgen::throw_str(&format!("{error:#}")); }
 }
+// Optional host bridge: a standalone embed without browser controls still starts Original.
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
+export function nfsGraphicsRead(){return globalThis.nfsGraphics?.read() ?? ''}
+export function nfsGraphicsSave(s){globalThis.nfsGraphics?.save(s)}
+export function nfsGraphicsReport(g,p){globalThis.nfsGraphics?.report(g,p)}
+export function nfsGraphicsTake(){return globalThis.nfsGraphics?.take() ?? 0}
+")]
+extern "C" {
+    fn nfsGraphicsRead() -> String;
+    fn nfsGraphicsSave(profile: &str);
+    fn nfsGraphicsReport(webgpu: bool, label: &str);
+    fn nfsGraphicsTake() -> u8;
+}
+pub fn graphics_profile() -> String { nfsGraphicsRead() }
+pub fn save_graphics(set: nfs_renderer::Enhancements, off: bool) {
+    nfsGraphicsSave(&nfs_game::enhanced::web_write_profile(set, off));
+}
+pub fn graphics_report(caps: nfs_renderer::WebEnhancementCaps, shown: nfs_renderer::Enhancements) {
+    nfsGraphicsReport(caps.is_webgpu(), nfs_game::enhanced::WebPreset::label(caps, shown));
+}
+pub fn graphics_command() -> Option<nfs_game::enhanced::WebPreset> {
+    use nfs_game::enhanced::WebPreset::*;
+    match nfsGraphicsTake() { 1 => Some(Original), 2 => Some(Lite), 3 => Some(Enhanced), _ => None }
+}
 pub fn renderer_ready() -> bool { READY.with(|r| r.borrow().is_some()) }
 pub fn take_renderer() -> Option<(Arc<Window>, Renderer)> { READY.with(|r| r.borrow_mut().take()) }
 pub fn begin_renderer(event_loop: &LoopCtl) {

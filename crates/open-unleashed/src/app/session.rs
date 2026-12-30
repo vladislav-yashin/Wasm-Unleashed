@@ -86,7 +86,19 @@ impl App {
         {
             let size = crate::web::surface_size(window.inner_size());
             renderer.resize(size.width, size.height);
-
+            if !played {
+                // Intro -> FE hands back the SAME renderer; initialize preferences only once.
+                use nfs_game::enhanced as g;
+                let caps = renderer.web_enhancement_caps();
+                g::install_web_caps(caps);
+                self.enh_mode = if caps.is_webgpu() { g::Mode::Normal } else { g::Mode::HardOriginal };
+                g::init(self.enh_mode);
+                let stored = caps.is_webgpu().then(crate::web::graphics_profile);
+                (self.enh, self.enh_stash) = g::web_start_profile(caps, stored.as_deref());
+                renderer.set_enhancements(self.enh);
+                g::set_panel_state(self.enh_player());
+                crate::web::graphics_report(caps, self.enh);
+            }
         }
         // **The start-up movies**, 0x4DD600 (main 0x4B6C42, once, on the first entry to the front
         // end): `NOINTROMOVIES` `[0x65743C]` — `fe.txt`'s `nointromovies`, 0 in the shipped file —
