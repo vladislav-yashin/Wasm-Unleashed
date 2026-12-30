@@ -1,9 +1,112 @@
-<!doctype html><meta charset="utf-8"><title>WASM renderer smoke test</title>
-<p id="result">Starting renderer…</p>
+<!doctype html>
+<meta charset="utf-8">
+<title>Wasm Unleashed · renderer self-test</title>
+<link rel="icon" href="data:,">
+<p id="result">Drawing a procedural checkerboard. No game files are used.</p>
 <script type="module">
-window.nfsFatal = error => { document.querySelector('#result').textContent = `FAIL: ${error}`; fetch('/smoke-result', {method:'POST', body:`FAIL: ${error}`}).catch(()=>{}); };
-window.nfsSmokeDone = label => { document.querySelector('#result').textContent = `PASS: ${label}`; fetch('/smoke-result', {method:'POST',body:`PASS: ${label}`}).catch(()=>{}); };
-window.addEventListener('error', event => window.nfsFatal(event.message));
-window.addEventListener('unhandledrejection', event => window.nfsFatal(event.reason));
-try { const {default:init} = await import('./pkg/open_unleashed.js'); await init(); } catch(error) { window.nfsFatal(error); }
+const params = new URLSearchParams(location.search);
+const requested = params.get("backend");
+const denyDevice = params.get("deny") === "device";
+let deviceDenied = false;
+const stages = [];
+let hdrPasses = 0, bloomPasses = 0, dirtBindings = 0;
+const views = new WeakMap();
+let baseline, device, gl, settled = false;
+function report(ok, detail) {
+  if (settled) return;
+  settled = true;
+  document.querySelector("#result").textContent = (ok ? "PASS: " : "FAIL: ") + detail;
+  if (params.get("report") === "1")
+    fetch("/smoke-result", {method:"POST", body:JSON.stringify({ok, detail, stages})}).catch(() => {});
+}
+globalThis.nfsFatal = e => report(false, String(e));
+addEventListener("error", e => nfsFatal(e.message));
+addEventListener("unhandledrejection", e => nfsFatal(e.reason));
+document.addEventListener("webglcontextlost", () => nfsFatal("WebGL context lost"), true);
+// Rust reports panics and errors intercepted by its wgpu error handler through the console.
+const logError = console.error.bind(console);
+console.error = (...args) => { logError(...args); if (/panicked at|wgpu error \(uncaptured\)|wgpu device lost/i.test(args.join(" "))) nfsFatal(args.join(" ")); };
+
+try {
+  // Reject the WebGPU adapter on this test page only. This exercises the real startup path for
+  // a browser that exposes navigator.gpu but cannot provide an adapter.
+  if (requested === "webgl" && !denyDevice && navigator.gpu)
+    Object.defineProperty(navigator.gpu, "requestAdapter", {value: async () => null});
+  if (globalThis.GPUTexture && globalThis.GPUCommandEncoder && globalThis.GPUDevice) {
+    // GPU-side witnesses complement the pixels and requested settings: an accidentally
+    // disabled HDR/chain branch must not count as a working effect.
+    const createView = GPUTexture.prototype.createView;
+    GPUTexture.prototype.createView = function(...args) {
+      const view = createView.apply(this, args);
+      views.set(view, {format:args[0]?.format ?? this.format, label:this.label});
+      return view;
+    };
+    const beginRenderPass = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function(desc) {
+      const pass = beginRenderPass.call(this, desc);
+      if (Array.from(desc.colorAttachments).some(a => a && views.get(a.view)?.format === "rgba16float"))
+        hdrPasses++;
+      if (desc.label === "bloom") bloomPasses++;
+      return pass;
+    };
+    const createBindGroup = GPUDevice.prototype.createBindGroup;
+    GPUDevice.prototype.createBindGroup = function(desc) {
+      const group = createBindGroup.call(this, desc);
+      if (desc.label === "bloom (tone map)" && Array.from(desc.entries).some(e => views.get(e.resource)?.label === "lens dirt"))
+        dirtBindings++;
+      return group;
+    };
+  }
+  if (globalThis.GPUAdapter) {
+    const original = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function(...args) {
+      if (denyDevice) { deviceDenied = true; throw new DOMException("Test device refused", "OperationError"); }
+      device = await original.apply(this, args);
+      device.addEventListener("uncapturederror", e => nfsFatal(e.error.message));
+      device.lost.then(info => { if (!settled) nfsFatal("WebGPU device lost: " + info.reason); });
+      return device;
+    };
+  }
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function(kind, ...args) {
+    const ctx = getContext.call(this, kind, ...args);
+    if (kind === "webgl2" && ctx) gl = ctx;
+    return ctx;
+  };
+
+  const probe = document.createElement("canvas");
+  probe.width = 48; probe.height = 32;
+  const ctx = probe.getContext("2d", {willReadFrequently:true});
+  // Called in the same JS task as present(), before WebGL's default drawing buffer is discarded.
+  globalThis.nfsSmokeFrame = (stage, hdr, dirt) => {
+    if (hdr && !hdrPasses || dirt && (!bloomPasses || !dirtBindings)) return false;
+    const canvas = document.querySelector("canvas");
+    if (!canvas || !canvas.width || !canvas.height) return false;
+    ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+    const pixels = ctx.getImageData(0, 0, probe.width, probe.height).data;
+    // Count clearly different colours, not the transparent margins or a tiny rounding difference.
+    let distinct = 0;
+    for (let i=4; i<pixels.length; i+=4) {
+      if (pixels[i+3] && Math.max(...[0,1,2].map(c => Math.abs(pixels[i+c]-pixels[c]))) >= 12) distinct++;
+    }
+    if (distinct < 24) return false;
+    if (stage === "original") baseline = Uint8ClampedArray.from(pixels);
+    if (stage === "restored" && (!baseline || pixels.some((v,i) => Math.abs(v-baseline[i]) > 2))) return false;
+    stages.push(stage);
+    hdrPasses = 0; bloomPasses = 0;
+    return true;
+  };
+  globalThis.nfsSmokeDone = async (backend, label) => {
+    if (requested && requested !== backend) return nfsFatal(`expected ${requested}, got ${backend} (${label})`);
+    if (denyDevice && !deviceDenied) return nfsFatal("device rejection not exercised");
+    if ((backend === "webgpu" && !device) || (backend === "webgl" && !gl)) return nfsFatal("no matching GPU context");
+    if (stages.join(",") !== "original,lite,enhanced,restored") return nfsFatal("incomplete frame sequence: " + stages);
+    if (device) await device.queue.onSubmittedWorkDone();
+    // Give queued error events a chance to arrive before reporting a pass.
+    await new Promise(resolve => setTimeout(resolve, 120));
+    report(true, backend + ": " + label);
+  };
+  const {default:init} = await import("./pkg/open_unleashed.js");
+  await init();
+} catch (error) { nfsFatal(error); }
 </script>

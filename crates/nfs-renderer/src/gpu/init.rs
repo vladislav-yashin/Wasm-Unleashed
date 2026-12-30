@@ -118,7 +118,9 @@ impl Core {
         let SceneSamplers { samplers, point_samplers, level0_samplers, point_level0_samplers, compute_supported, aniso_supported, aniso_samplers, sprite_sampler } = Self::create_samplers(&device, &adapter);
         let SpriteSetup { sprite_layout, sprite_pipeline, sprite_flat_pipeline, sprite_depth_pipelines, belt, sprite_buf } = Self::create_sprite_setup(&device, format);
         let presenter = crate::present::Presenter::new(&device);
+        let web_caps = crate::WebEnhancementCaps::for_adapter(&adapter, &device, ms_supported, ms_supported_hdr, hdr_ok, aniso_supported, compute_supported);
         let mut r = Self {
+            web_caps,
             surface,
             device,
             queue,

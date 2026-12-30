@@ -209,6 +209,8 @@ pub(super) fn build_gi_state(
     breakable_articles: &std::collections::HashSet<usize>,
     smackable_articles: &std::collections::HashSet<usize>,
 ) -> Option<crate::gi::State> {
+    #[cfg(target_arch = "wasm32")]
+    if crate::enhanced::web_choices(nfs_renderer::E32.0 as usize).is_none() { return None; }
     (crate::enhanced::enabled() && !track.is_night()).then(|| {
         let t = nfs_platform::time::Instant::now();
         let animated: std::collections::HashSet<usize> = anim_articles.iter().map(|a| a.article).collect();

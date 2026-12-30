@@ -160,6 +160,8 @@ pub fn group_items(state: &Enhancements) -> Vec<Vec<Item>> {
                 if !ENHANCEMENT_REGISTRY[i].available() {
                     continue;
                 }
+                #[cfg(target_arch = "wasm32")]
+                if web_choices(i).is_none() { continue; }
                 v.push(Item::Entry(i));
                 if i == nfs_renderer::E38.0 as usize {
                     match state.level(nfs_renderer::E38) {
@@ -171,7 +173,7 @@ pub fn group_items(state: &Enhancements) -> Vec<Vec<Item>> {
                 }
             }
             v
-        }))
+        }).filter(|group| group.len() > 1))
         .collect()
 }
 

@@ -23,6 +23,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::path::PathBuf;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::*;
+
 mod panel;
 mod settings;
 mod strings;

@@ -1,9 +1,16 @@
 # Enhancements
 
-These settings are available in the native build. The browser build uses the original graphics pipeline and the shell’s render scale.
-
-
 **English** | [Русский](../ru/enhanced.md)
+
+## In a browser
+
+The first launch uses **Original**. In the browser toolbar choose **Lite** or **Enhanced** to enable the effects supported by your WebGPU device. For individual settings, open **Options → Graphics → Enhancements** in the game. A hand-tuned combination shows as **Custom**. Press **0** to compare your settings with Original. HD textures (E41) are not used; no texture pack is required.
+
+If WebGPU is unavailable, the browser uses the original WebGL2 renderer. Switching to WebGL2 does not discard your saved WebGPU choices. The launcher's render-scale control is separate: it trades resolution for speed without enabling effects. The native list below is not a promise that every effect or level is available in your browser.
+
+For one launch without reading the saved graphics profile, open `/game.html?graphics=original`. [Source-only renderer check](web-graphics-testing.md).
+
+## Native build
 
 The game is the faithful engine with improvements to the picture. They are off on the first start (the original's graphics): the **0** key or the panel's **graphics** row turns them on, and the choice is remembered. Each improvement has its own switch;
 The **0** key shows the original's graphics at once, and with all of them off the game is the original, frame for frame.

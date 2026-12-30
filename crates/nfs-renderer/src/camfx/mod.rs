@@ -61,6 +61,7 @@ pub(crate) struct Dirt {
 impl Dirt {
     /// PERF: the mask's generation (tens of ms of CPU) on a thread of its own, started before the dirt is first needed;
     /// [`Self::new`] takes its result.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn generate() -> std::thread::JoinHandle<Vec<f32>> {
         std::thread::spawn(|| generate_dirt(DIRT_SIZE.0, DIRT_SIZE.1))
     }
