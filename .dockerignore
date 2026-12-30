@@ -13,3 +13,13 @@
 !crates/**
 !tools/
 !tools/**
+# Cargo resolves workspace-local and patched dependencies before selecting nfs-relay.
+!third_party/
+!third_party/LICENSE.MIT
+!third_party/README.md
+!third_party/wgpu-ffx/
+!third_party/wgpu-ffx/**
+!third_party/wgpu-ffx-shaders-spv/
+!third_party/wgpu-ffx-shaders-spv/**
+!third_party/wgpu-hal/
+!third_party/wgpu-hal/**
