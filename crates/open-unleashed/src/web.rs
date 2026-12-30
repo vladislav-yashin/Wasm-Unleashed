@@ -218,8 +218,74 @@ pub fn resize(window: &Window) {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function nfsSmoke(){return location.pathname.endsWith('/smoke.html')} export function nfsSmokeDone(label){globalThis.nfsSmokeDone?.(label)}")]
-extern "C" { fn nfsSmoke() -> bool; fn nfsSmokeDone(label: &str); }
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function nfsSmoke(){return location.pathname.endsWith('/smoke.html')} export function nfsSmokeFrame(stage){return globalThis.nfsSmokeFrame(stage)} export function nfsSmokeDone(backend,label){globalThis.nfsSmokeDone?.(backend,label)}")]
+extern "C" {
+    fn nfsSmoke() -> bool;
+    fn nfsSmokeFrame(stage: &str) -> bool;
+    fn nfsSmokeDone(backend: &str, label: &str);
+}
+
+async fn smoke_renderer(window: Arc<Window>) -> anyhow::Result<()> {
+    use nfs_game::enhanced::{WebPreset, install_web_caps, web_start_profile, web_write_profile};
+    use nfs_renderer::{Camera, DrawItem, Enhancements, MaterialDesc, MeshData, Scene};
+    let mut renderer = Renderer::new_async(window).await?;
+    let caps = renderer.web_enhancement_caps();
+    install_web_caps(caps);
+    let (fresh, _) = web_start_profile(caps, None);
+    anyhow::ensure!(fresh == Enhancements::ORIGINAL, "fresh browser profile is not Original");
+    anyhow::ensure!(renderer.enhancements() == fresh, "renderer did not start in Original");
+
+    // A native-only/HD profile saved by an older build must not turn these back on.
+    let stale = r#"{"version":1,"original":false,"levels":{"E41":1,"E38":2}}"#;
+    let (filtered, _) = web_start_profile(caps, Some(stale));
+    anyhow::ensure!(filtered == Enhancements::ORIGINAL, "stale unsupported profile reactivated");
+
+    // An actual draw using procedural source data; never mounts or loads a game installation.
+    let mesh = renderer.upload_mesh(&MeshData::grid(6.0, 1.0));
+    let material = renderer.create_material(MaterialDesc { cull_back: false, ..MaterialDesc::flat() });
+    let scene = Scene {
+        items: vec![DrawItem { mesh, material, ..Default::default() }],
+        clear_color: [0.07, 0.18, 0.35, 1.0],
+        ..Default::default()
+    };
+    let camera = Camera::default();
+    for (stage, preset, width, height) in [
+        ("original", WebPreset::Original, 256, 144),
+        ("lite", WebPreset::Lite, 192, 128),
+        ("enhanced", WebPreset::Enhanced, 256, 144),
+        ("restored", WebPreset::Original, 256, 144),
+    ] {
+        let levels = preset.levels(caps);
+        anyhow::ensure!(levels == caps.sanitize(levels) && !levels.is_on(nfs_renderer::E41),
+            "{stage}: exposed unsupported levels or HD textures");
+        anyhow::ensure!(levels.any_on() == (caps.is_webgpu() && matches!(stage, "lite" | "enhanced")),
+            "{stage}: preset ineffective on WebGPU or active on WebGL");
+        let stored = web_write_profile(levels, !levels.any_on());
+        let (after_reload, _) = web_start_profile(caps, Some(&stored));
+        anyhow::ensure!(after_reload == levels, "{stage}: saved state does not round trip");
+        renderer.set_enhancements(levels);
+        renderer.resize(width, height);
+        anyhow::ensure!(renderer.enhancements() == levels && renderer.size() == (width, height),
+            "{stage}: applied renderer state differs from requested state");
+        // A reconfigured surface may legitimately skip its first frame. Do not equate render(Ok)
+        // with presentation: the JS witness reads back our non-uniform checker from the canvas.
+        let mut visible = false;
+        for _ in 0..4 {
+            renderer.render(&scene, &camera)?;
+            visible = nfsSmokeFrame(stage);
+            if visible { break; }
+            nfs_platform::delay(40).await;
+        }
+        anyhow::ensure!(visible, "{stage}: no checker frame or failed Original restoration");
+        nfs_platform::delay(16).await;
+    }
+    let backend = if caps.is_webgpu() { "webgpu" } else { "webgl" };
+    nfsSmokeDone(backend, nfs_renderer::ADAPTER_LABEL.get().map_or("unknown", String::as_str));
+    // Keep the GPU alive until the browser has delivered diagnostics from the last submission.
+    nfs_platform::delay(1000).await;
+    Ok(())
+}
+
 fn smoke() {
     struct Smoke;
     impl ApplicationHandler for Smoke {
@@ -227,16 +293,8 @@ fn smoke() {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             let window = Arc::new(Window::create(event_loop, Window::default_attributes()).expect("smoke canvas"));
             wasm_bindgen_futures::spawn_local(async move {
-                match Renderer::new_async(window).await {
-                    Ok(mut renderer) => {
-                        match renderer.render(&nfs_renderer::Scene::default(), &nfs_renderer::Camera::default()) {
-                            Ok(()) => nfsSmokeDone(nfs_renderer::ADAPTER_LABEL.get().map_or("GPU", String::as_str)),
-                            Err(error) => nfsFatal(&format!("smoke frame: {error:#}")),
-                        }
-                        // Keep the surface alive through presentation.
-                        nfs_platform::delay(1000).await;
-                    }
-                    Err(error) => nfsFatal(&format!("smoke initialization: {error:#}")),
+                if let Err(error) = smoke_renderer(window).await {
+                    nfsFatal(&format!("renderer smoke: {error:#}"));
                 }
             });
         }
