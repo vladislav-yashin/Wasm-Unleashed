@@ -544,6 +544,7 @@ pub(crate) struct Core {
     /// core starts on [`crate::Enhancements::ORIGINAL`], whose every GPU-side branch is `master`'s
     /// code path. An enhancement tests `self.enhancements.is_on(..)` and nothing else.
     pub(crate) enhancements: crate::Enhancements,
+    pub(crate) web_caps: crate::WebEnhancementCaps,
     /// ENHANCEMENT E1: the sample counts (2, 4, 8) the colour format and the depth format both
     /// support multisampled and resolved, from the adapter (bit `n.trailing_zeros()`)
     ms_supported: u32,

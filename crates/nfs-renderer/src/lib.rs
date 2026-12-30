@@ -72,6 +72,8 @@ mod soft;
 mod temporal;
 mod upscale;
 mod wgsl;
+mod web_enhancements;
+pub use web_enhancements::WebEnhancementCaps;
 
 pub use camera::Camera;
 pub use camfx::MotionPrev;

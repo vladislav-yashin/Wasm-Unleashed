@@ -187,6 +187,7 @@ pub struct Renderer {
     gamma: f32,
     /// the last [`Self::set_enhancements`] value, so an unchanged one records nothing
     enhancements: crate::Enhancements,
+    web_caps: crate::WebEnhancementCaps,
     /// ENHANCEMENT E33: the display does extended-range output (probed once at the start, on the main thread)
     edr_ok: bool,
     /// ENH-LITE: the adapter's class, read once at the start
@@ -214,6 +215,7 @@ impl Renderer {
             offscreen: core.offscreen_sizes(),
             gamma: 1.0,
             enhancements: crate::Enhancements::ORIGINAL,
+            web_caps: core.web_caps,
             edr_ok: core.edr_available(),
             gpu_class: core.gpu_class(),
             exact_pipelines: false,
@@ -258,6 +260,7 @@ impl Renderer {
             offscreen: HashMap::new(),
             gamma: 1.0,
             enhancements: crate::Enhancements::ORIGINAL,
+            web_caps: Default::default(),
             edr_ok: false,
             gpu_class: crate::GpuClass::Strong,
             exact_pipelines: false,
@@ -768,7 +771,12 @@ impl Renderer {
         self.rec(Cmd::ModeFrame(size));
     }
 
+    /// Browser-only capabilities of the acquired device. WebGL2 (and native/headless) report Original only.
+    pub fn web_enhancement_caps(&self) -> crate::WebEnhancementCaps { self.web_caps }
+
     pub fn set_enhancements(&mut self, e: crate::Enhancements) {
+        #[cfg(target_arch = "wasm32")]
+        let e = self.web_caps.sanitize(e);
         if self.enhancements != e {
             self.enhancements = e;
             self.rec(Cmd::Enhancements(e));

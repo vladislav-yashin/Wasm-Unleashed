@@ -59,6 +59,41 @@ pub(crate) fn prefer_dx12_over(vendor: u32, device_type: wgpu::DeviceType, backe
 }
 
 impl Core {
+    /// Same feature/limit contract regardless of how the adapter was selected.
+    async fn request_render_device(adapter: &wgpu::Adapter, minimal_profile: bool) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+        adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("nfs-renderer"),
+            // ENHANCEMENT E1 asks the adapter which sample counts a format has (2× and 8× need this
+            // feature to be reported); it changes nothing a draw does. ENHANCEMENT E41: `TEXTURE_COMPRESSION_BC` (Metal on Apple Silicon and
+            // Intel Macs, Vulkan / Direct3D 12 on desktop GPUs report it) lets the HD pack's BC7 textures upload as they are; without it the
+            // game decodes them on the CPU
+            required_features: if minimal_profile { wgpu::Features::empty() } else { (adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::CLEAR_TEXTURE)) | if adapter.get_info().backend == wgpu::Backend::Vulkan && crate::dbg::flags().fsr_passthrough { adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS } else { wgpu::Features::empty() } | if crate::prof::request_timestamps() { adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) } else { wgpu::Features::empty() } | crate::shader_cache::features(adapter) },
+            // PLATFORM GLUE (shader cache): `PIPELINE_CACHE` (Vulkan, when the cache is on) only lets pipelines be built from a
+            // cache; it changes nothing a pipeline does
+            // ENHANCEMENT E37: FSR 3.1 also takes `TEXTURE_FORMAT_16BIT_NORM` (its Lanczos LUT is `R16Snorm`) and `FLOAT32_FILTERABLE`
+            // (its `R32Float` / `Rg32Float` images are bound filterable) and `CLEAR_TEXTURE` (the history is cleared on a reset), asked for when the adapter has them: they change nothing a draw does.
+            // Its SPD passes bind 8 storage images in one stage (wgpu's default is 4) and its
+            // luma pyramid needs more group memory than the default 16 KiB; asked up to what the adapter has (nothing the
+            // game draws uses them)
+            required_limits: {
+                let have = adapter.limits();
+                #[cfg(target_arch = "wasm32")]
+                if adapter.get_info().backend == wgpu::Backend::Gl {
+                    let mut limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(have.clone());
+                    // The common layouts contain several optional uniform blocks, even when the classic shader omits them.
+                    limits.max_uniform_buffers_per_shader_stage = have.max_uniform_buffers_per_shader_stage.min(12);
+                    limits
+                } else {
+                    device_limits(have, minimal_profile)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                device_limits(have, minimal_profile)
+
+            },
+            ..Default::default()
+        }).await
+    }
+
     /// The instance, the surface and the adapter, the device and its queue, the surface's configuration and what the adapter
     /// can do (E1's sample counts, E7's float target, E33's extended range).
     pub(super) async fn create_device(window: Arc<Window>) -> Result<DeviceSetup> {
@@ -158,30 +193,37 @@ impl Core {
         (instance, surface, adapter, hardware)
         };
         #[cfg(target_arch = "wasm32")]
-        let (instance, surface, adapter, hardware) = {
+        let (instance, surface, adapter, hardware, device, queue) = {
             let canvas = window.canvas().context("missing game canvas")?;
             let webgpu = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::BROWSER_WEBGPU,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
-            // Request a WebGPU adapter before acquiring its canvas context. A browser can
-            // expose navigator.gpu without an available adapter, and canvas contexts are exclusive.
-            let webgpu_adapter = webgpu.request_adapter(&wgpu::RequestAdapterOptions::default()).await;
-            let webgpu_surface = webgpu_adapter.ok().and_then(|adapter| {
-                webgpu.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).ok().map(|surface| (surface, adapter))
-            });
-            if let Some((surface, adapter)) = webgpu_surface {
-                (webgpu, surface, adapter, Vec::<String>::new())
-            } else {
-                let gl = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::GL,
-                    ..wgpu::InstanceDescriptor::new_without_display_handle()
-                });
-                let surface = gl.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).context("create WebGL2 surface")?;
-                let adapter = gl.request_adapter(&wgpu::RequestAdapterOptions {
-                    compatible_surface: Some(&surface), ..Default::default()
-                }).await.context("WebGPU and WebGL2 adapters unavailable")?;
-                (gl, surface, adapter, Vec::new())
+            // A canvas cannot switch context type once claimed. Acquire the *device*, not just the
+            // adapter, before requesting a WebGPU canvas. Policy/limits can reject requestDevice
+            // even after requestAdapter succeeds. Until the canvas is claimed GL remains an option.
+            let candidate = async {
+                let adapter = webgpu.request_adapter(&wgpu::RequestAdapterOptions::default()).await.context("request WebGPU adapter")?;
+                anyhow::ensure!(adapter.get_info().backend == wgpu::Backend::BrowserWebGpu, "not a WebGPU adapter");
+                let (device, queue) = Self::request_render_device(&adapter, crate::prof::minimal()).await.context("request WebGPU device")?;
+                let surface = webgpu.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).context("create WebGPU surface")?;
+                Ok::<_, anyhow::Error>((surface, adapter, device, queue))
+            }.await;
+            match candidate {
+                Ok((surface, adapter, device, queue)) => (webgpu, surface, adapter, Vec::<String>::new(), device, queue),
+                Err(webgpu_error) => {
+                    tracing::warn!(error = %webgpu_error, "WebGPU unavailable; trying WebGL2 Classic");
+                    let gl = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::GL,
+                        ..wgpu::InstanceDescriptor::new_without_display_handle()
+                    });
+                    let surface = gl.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).context("create WebGL2 surface")?;
+                    let adapter = gl.request_adapter(&wgpu::RequestAdapterOptions {
+                        compatible_surface: Some(&surface), ..Default::default()
+                    }).await.context("WebGPU and WebGL2 adapters unavailable")?;
+                    let (device, queue) = Self::request_render_device(&adapter, crate::prof::minimal()).await.context("request WebGL2 device")?;
+                    (gl, surface, adapter, Vec::new(), device, queue)
+                }
             }
         };
         tracing::info!(info = ?adapter.get_info(), features = ?adapter.features(), "chosen adapter");
@@ -208,39 +250,10 @@ impl Core {
         // The device request is logged first: a driver that crashes inside it (the UHD 600's Vulkan one did) leaves nothing else to
         // read, and the next start then runs in safe mode (`guard.rs` in the application). PASSTHROUGH_SHADERS (E37 FSR's SPIR-V passthrough)
         // is no longer requested by default (opt in with `NFS_FSR_PASSTHROUGH=1`): FSR runs through naga, bit-identical (ENH-FSR3)
+        #[cfg(not(target_arch = "wasm32"))]
         tracing::info!(minimal = minimal_profile, "requesting the device (if the log ends here, the driver crashed creating it: the next start runs in safe mode)");
-        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("nfs-renderer"),
-            // ENHANCEMENT E1 asks the adapter which sample counts a format has (2× and 8× need this
-            // feature to be reported); it changes nothing a draw does. ENHANCEMENT E41: `TEXTURE_COMPRESSION_BC` (Metal on Apple Silicon and
-            // Intel Macs, Vulkan / Direct3D 12 on desktop GPUs report it) lets the HD pack's BC7 textures upload as they are; without it the
-            // game decodes them on the CPU
-            required_features: if minimal_profile { wgpu::Features::empty() } else { (adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::CLEAR_TEXTURE)) | if adapter.get_info().backend == wgpu::Backend::Vulkan && crate::dbg::flags().fsr_passthrough { adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS } else { wgpu::Features::empty() } | if crate::prof::request_timestamps() { adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) } else { wgpu::Features::empty() } | crate::shader_cache::features(&adapter) },
-            // PLATFORM GLUE (shader cache): `PIPELINE_CACHE` (Vulkan, when the cache is on) only lets pipelines be built from a
-            // cache; it changes nothing a pipeline does
-            // ENHANCEMENT E37: FSR 3.1 also takes `TEXTURE_FORMAT_16BIT_NORM` (its Lanczos LUT is `R16Snorm`) and `FLOAT32_FILTERABLE`
-            // (its `R32Float` / `Rg32Float` images are bound filterable) and `CLEAR_TEXTURE` (the history is cleared on a reset), asked for when the adapter has them: they change nothing a draw does.
-            // Its SPD passes bind 8 storage images in one stage (wgpu's default is 4) and its
-            // luma pyramid needs more group memory than the default 16 KiB; asked up to what the adapter has (nothing the
-            // game draws uses them)
-            required_limits: {
-                let have = adapter.limits();
-                #[cfg(target_arch = "wasm32")]
-                if adapter_info.backend == wgpu::Backend::Gl {
-                    let mut limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(have.clone());
-                    // The common layouts contain several optional uniform blocks, even when the classic shader omits them.
-                    limits.max_uniform_buffers_per_shader_stage = have.max_uniform_buffers_per_shader_stage.min(12);
-                    limits
-                } else {
-                    device_limits(have, minimal_profile)
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                device_limits(have, minimal_profile)
-
-            },
-            ..Default::default()
-        }).await
-        .context("request device")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (device, queue) = Self::request_render_device(&adapter, minimal_profile).await.context("request device")?;
         // A GPU error never stops the game: wgpu's default for an error no scope caught is a panic, which closes a GUI release silently.
         device.on_uncaptured_error(Arc::new(gpu_error));
         device.set_device_lost_callback(|reason, msg| {
@@ -293,7 +306,8 @@ impl Core {
             let dep = adapter.get_texture_format_features(DEPTH_FORMAT).flags;
             let mut m = 0u32;
             for n in [2u32, 4, 8] {
-                if col.sample_count_supported(n) && dep.sample_count_supported(n) {
+                if col.sample_count_supported(n) && dep.sample_count_supported(n)
+                    && (!cfg!(target_arch = "wasm32") || col.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)) {
                     m |= n;
                 }
             }
