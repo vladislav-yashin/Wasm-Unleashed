@@ -31,8 +31,13 @@
   .hero-heading { display: grid; grid-template-columns: 1.5fr 1fr; gap: 4rem; align-items: end; padding-block: 4rem 3rem; }
   .hero-intro { max-width: 23rem; justify-self: end; padding-bottom: .3rem; }
   .hero-intro p { font-size: 1rem; line-height: 1.8; color: #c2bdaf; margin-bottom: 1.6rem; }
-  .hero-help { display: block; margin-top: 1rem; font-size: .75rem; color: var(--color-muted); }
+  .hero-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; min-height: 1.6rem; margin-top: 1rem; }
+  .hero-help { font-size: .75rem; color: var(--color-muted); }
   .hero-help:hover { color: var(--color-paper); }
+  .online-badge:not([hidden]) { display: inline-flex; align-items: center; gap: .45rem; padding: .26rem .65rem; border: 1px solid #b3a48a4d; background: #24241f; color: var(--color-muted); font-size: .72rem; line-height: 1.2; letter-spacing: .03em; font-variant-numeric: tabular-nums; }
+  .online-badge[data-active="true"] { border-color: #d6b47973; color: var(--color-paper); }
+  .online-dot { width: .42rem; height: .42rem; border-radius: 50%; background: #aaa69773; flex-shrink: 0; }
+  .online-badge[data-active="true"] .online-dot { background: #7ec98f; box-shadow: 0 0 7px #7ec98f8c; }
   .hero-photo { position: relative; border: 1px solid #b3a48a55; padding: .5rem; background: #2a2922; }
   .hero-art { display: block; width: 100%; height: auto; aspect-ratio: 1942 / 809; object-fit: cover; }
   .photo-stamp { position: absolute; top: 2rem; left: 2rem; font-size: clamp(.9rem, 2vw, 1.6rem); font-weight: 900; font-style: italic; line-height: 1; letter-spacing: -.04em; color: #fff4df; text-shadow: 0 2px 12px #0008; }

@@ -40,7 +40,9 @@ the production environment or its secrets.
 
 The application container never publishes a port on a public interface. The
 relay is reachable only through nginx on the compose network; nginx proxies
-`/relay` to it. The production compose file binds both slots to loopback:
+`/relay` and `/online` (the in-memory active player presence counter) to it so
+blue-green switches preserve the active player count. The production compose
+file binds both slots to loopback:
 
 - `127.0.0.1:18080` - blue
 - `127.0.0.1:18081` - green

@@ -6,6 +6,7 @@ browser's same-origin WebSocket URL works exactly as it does behind nginx in pro
 """
 import argparse
 from functools import partial
+from http.client import HTTPConnection
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -44,10 +45,62 @@ class Handler(SimpleHTTPRequestHandler):
         return super().translate_path(path)
 
     def do_GET(self):
-        if urlsplit(self.path).path == '/relay':
+        route = urlsplit(self.path).path
+        if route == '/relay':
             self.proxy_relay()
             return
+        if route == '/online':
+            self.proxy_online()
+            return
         super().do_GET()
+
+    def do_POST(self):
+        if urlsplit(self.path).path == '/online':
+            self.proxy_online()
+            return
+        self.send_error(404)
+
+    def proxy_online(self):
+        """Forward HTTP GET/POST `/online` presence requests to the local relay."""
+        port = type(self).relay_port
+        if not port:
+            self.send_error(503, 'the relay is not running; start serve.py with --relay')
+            return
+        body = b''
+        if self.command == 'POST':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                self.send_error(400, 'invalid Content-Length')
+                return
+            if length < 0 or length > 1024:
+                self.send_error(413, 'payload too large')
+                return
+            body = self.rfile.read(length) if length else b''
+        client_ip = self.client_address[0]
+        forwarded = {'X-Real-IP': client_ip, 'X-Forwarded-For': client_ip}
+        for name in ('Origin', 'Content-Type'):
+            value = self.headers.get(name)
+            if value is not None:
+                forwarded[name] = value
+        connection = HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            connection.request(self.command, '/online', body=body if self.command == 'POST' else None, headers=forwarded)
+            response = connection.getresponse()
+            payload = response.read()
+        except OSError as error:
+            self.send_error(502, f'relay unavailable: {error}')
+            return
+        finally:
+            connection.close()
+        self.send_response(response.status)
+        content_type = response.getheader('Content-Type')
+        if content_type:
+            self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
 
     def proxy_relay(self):
         """Tunnel one WebSocket handshake and the frames after it to the relay.
@@ -134,9 +187,14 @@ class Handler(SimpleHTTPRequestHandler):
         return super().send_head()
 
     def end_headers(self):
-        if urlsplit(self.path).path.startswith('/data/objects/'):
+        route = urlsplit(self.path).path
+        if route.startswith('/data/objects/'):
             self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('Cache-Control', 'public, max-age=31536000, immutable' if urlsplit(self.path).path.startswith('/data/objects/') else 'no-cache')
+            self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+        elif route == '/online':
+            self.send_header('Cache-Control', 'no-store')
+        else:
+            self.send_header('Cache-Control', 'no-cache')
         super().end_headers()
 
 

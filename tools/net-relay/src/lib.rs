@@ -6,5 +6,6 @@
 //! unchanged. The framing is `nfs_net::relay`; the game's own bytes never change.
 
 pub mod config;
+pub mod online;
 pub mod server;
 pub mod target;

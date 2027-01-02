@@ -1,14 +1,16 @@
 //! The HTTP/WebSocket server and one relay connection.
 //!
 //! `/relay?target=a.b.c.d:port` upgrades, opens one connected UDP socket to the validated target,
-//! sends the endpoint the host will see, and then forwards datagrams in both directions. `/healthz`
-//! answers the deployment's health checks. Everything else is 404.
+//! sends the endpoint the host will see, and then forwards datagrams in both directions. `/online`
+//! tracks active in-game browser tabs and reports their count. `/healthz` answers the deployment's
+//! health checks. Everything else is 404.
 
 use crate::config::Config;
+use crate::online::{self, Command, OnlineTracker};
 use crate::target::{Cidr, TargetPolicy};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -43,6 +45,11 @@ pub struct AppState {
     /// One token bucket per address that tried to upgrade, so a handshake flood is bounded even
     /// when the relay is reached without the edge's request limit.
     upgrades: Mutex<HashMap<IpAddr, Rate>>,
+    /// Separate per-address rate buckets for `/online` heartbeats so presence updates cannot
+    /// starve `/relay` upgrades or vice versa.
+    online_rates: Mutex<HashMap<IpAddr, Rate>>,
+    /// Active browser game tabs (single-player and network play alike).
+    online: OnlineTracker,
     /// The deployment's bandwidth bill, shared by every connection.
     bandwidth: Mutex<Bandwidth>,
     /// Datagrams the budget refused, for the periodic log line.
@@ -57,6 +64,7 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         let policy = config.policy();
         let bandwidth = Bandwidth::new(config.max_bytes_per_sec);
+        let online = OnlineTracker::new(config.max_connections_per_ip);
         let (shutdown, _) = broadcast::channel(16);
         Self {
             config,
@@ -65,6 +73,8 @@ impl AppState {
             per_ip: Mutex::new(HashMap::new()),
             per_target: Mutex::new(HashMap::new()),
             upgrades: Mutex::new(HashMap::new()),
+            online_rates: Mutex::new(HashMap::new()),
+            online,
             bandwidth: Mutex::new(bandwidth),
             dropped: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -117,8 +127,17 @@ impl AppState {
     /// Charge one upgrade attempt to `ip`. `false` means the address is opening WebSockets too
     /// fast; the answer is `429` like a full slot, because waiting is the only remedy either way.
     fn admit_upgrade(&self, ip: IpAddr) -> bool {
+        self.admit_bucket(&self.upgrades, ip)
+    }
+
+    /// Charge one `/online` update to `ip` so a direct caller cannot flood presence mutations.
+    fn admit_online(&self, ip: IpAddr) -> bool {
+        self.admit_bucket(&self.online_rates, ip)
+    }
+
+    fn admit_bucket(&self, map: &Mutex<HashMap<IpAddr, Rate>>, ip: IpAddr) -> bool {
         let now = Instant::now();
-        let mut buckets = self.upgrades.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buckets = map.lock().unwrap_or_else(|e| e.into_inner());
         let allowed = buckets.entry(ip).or_insert_with(|| Rate::new(self.config.max_upgrades_per_sec)).allow();
         if buckets.len() > UPGRADE_BUCKETS {
             buckets.retain(|_, bucket| !bucket.unused_for(now, UPGRADE_BUCKET_IDLE));
@@ -227,12 +246,59 @@ struct RelayQuery {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/online", get(get_online).post(post_online).layer(DefaultBodyLimit::max(256)))
         .route("/relay", get(upgrade))
         .with_state(state)
 }
 
 async fn health() -> &'static str {
     "ok\n"
+}
+
+fn online_response(count: usize) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")],
+        format!("{{\"online\":{count}}}\n"),
+    )
+        .into_response()
+}
+
+async fn get_online(State(state): State<Arc<AppState>>) -> Response {
+    online_response(state.online.count(Instant::now()))
+}
+
+async fn post_online(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !state.config.allowed_origin(origin) {
+        tracing::debug!(?origin, "relay: online origin refused");
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+    let ip = client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    if !state.admit_online(ip) {
+        state.note_refused(ip, "online rate");
+        return (StatusCode::TOO_MANY_REQUESTS, "too many presence updates").into_response();
+    }
+    let command = match online::parse_command(&body) {
+        Ok(command) => command,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let now = Instant::now();
+    match command {
+        Command::Active(id) => match state.online.heartbeat(id, ip, now) {
+            Ok(count) => online_response(count),
+            Err(reason) => {
+                state.note_refused(ip, reason.name());
+                (StatusCode::TOO_MANY_REQUESTS, "too many online sessions").into_response()
+            }
+        },
+        Command::Leave(id) => online_response(state.online.leave(id, now)),
+    }
 }
 
 async fn upgrade(

@@ -10,6 +10,7 @@ import { applyScale, storedScale } from './render-scale.mjs';
 import { applyUnlockName, normalizeUnlockName, storedUnlockName } from './unlock-all.mjs';
 import { leaveGame } from './exit-game.mjs';
 import { installNetwork } from './net.mjs';
+import { startGamePresence } from './online.mjs';
 const status = document.querySelector('#status');
 const loader = document.querySelector('#loader');
 const start = document.querySelector('#start');
@@ -185,13 +186,14 @@ const report = (error, {compact = false} = {}) => {
   say(start, () => t(recovery ? 'action.reload' : 'action.retry'));
   // Even a failure before the canvas or renderer exists can be retried without a stored preset.
   restartOriginal.hidden = compact;
-  if (recovery) flush();
+  if (recovery) { presence?.stop(); presence = null; flush(); }
   start.focus();
 };
 globalThis.nfsFatal = text => { recovery = true; report(new Error(text)); };
 window.addEventListener('unhandledrejection', event => report(event.reason));
 window.addEventListener('error', event => report(event.error || event.message));
 let timer;
+let presence = null;
 let retryResources;
 async function flush() {
   if (!fs?.dirty.size) return;
@@ -201,7 +203,7 @@ async function flush() {
 }
 // The in-game Exit command (`web.rs`'s `nfsExitGame`): save, leave fullscreen and return to the
 // site's home page. The WebAssembly instance cannot be restarted, so re-entering reloads the page.
-globalThis.nfsExitGame = () => { void leaveGame(globalThis, flush); };
+globalThis.nfsExitGame = () => { presence?.stop(); presence = null; void leaveGame(globalThis, flush); };
 async function launch({ gesture = false } = {}) {
   if (launching && !retryResources && !recovery) return;
   if (recovery) { location.reload(); return; }
@@ -285,6 +287,7 @@ async function launch({ gesture = false } = {}) {
       timer = setInterval(flush, 1000);
     }
     await waitForGame();
+    if (!recovery && !presence) presence = startGamePresence();
     finishLoading();
     // Keep the flag during any failed start. A healthy start has now consumed this one-shot
     // override: a later regular Start/Reload restores the stored choice unless the user changes it.

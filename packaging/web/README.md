@@ -227,7 +227,12 @@ when desired. The existing game shell is available at `game.html` (including its
 The landing page is rendered at build time and delivered as complete HTML by
 Nginx or the local server. All headings, links and FAQ answers work without
 JavaScript; no Node server or client hydration is needed. The game is loaded
-only on the play page.
+only on the play page. `online.mjs` progressively enhances the hero section with
+a live player count (`GET /online`, including `0 players online` when nobody is
+playing); active `game.html` tabs heartbeat `POST /online` with an ephemeral
+in-memory token once the engine starts and send `leave` on exit or tab close. On
+static-only hosts without the relay proxy (`serve.py` without `--relay`), the
+indicator stays hidden.
 
 Node >= 22 and npm are required to compile the pinned Tailwind CSS dependencies.
 The normal `python3 tools/web/build.py` build includes the landing page. For a

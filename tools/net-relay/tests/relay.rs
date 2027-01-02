@@ -265,3 +265,77 @@ async fn one_address_cannot_flood_upgrades() {
     drop(first);
     server.abort();
 }
+
+fn http_request(addr: SocketAddr, raw: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_string())
+}
+
+#[tokio::test]
+async fn online_endpoint_counts_active_tabs_enforces_origin_and_leaves() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let config = Config {
+        listen: relay_addr,
+        allowed_origins: vec!["https://porsche.nfs.place".into()],
+        max_connections_per_ip: 1,
+        ..Config::default()
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(Arc::new(AppState::new(config))).into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+
+    let get_req = format!("GET /online HTTP/1.1\r\nHost: {relay_addr}\r\nConnection: close\r\n\r\n");
+    let (status, body) = tokio::task::spawn_blocking(move || http_request(relay_addr, &get_req)).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "{\"online\":0}");
+
+    // Foreign Origin is rejected on POST.
+    let bad_origin = format!(
+        "POST /online HTTP/1.1\r\nHost: {relay_addr}\r\nOrigin: https://evil.test\r\nContent-Length: 39\r\nConnection: close\r\n\r\nactive 0123456789abcdef0123456789abcdef"
+    );
+    let (status, _) = tokio::task::spawn_blocking(move || http_request(relay_addr, &bad_origin)).await.unwrap();
+    assert_eq!(status, 403);
+
+    // Allowed Origin registers the tab for its forwarded client IP.
+    let post_a = format!(
+        "POST /online HTTP/1.1\r\nHost: {relay_addr}\r\nOrigin: https://porsche.nfs.place\r\nX-Forwarded-For: 198.51.100.1\r\nContent-Length: 39\r\nConnection: close\r\n\r\nactive 0123456789abcdef0123456789abcdef"
+    );
+    let (status, body) = tokio::task::spawn_blocking(move || http_request(relay_addr, &post_a)).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "{\"online\":1}");
+
+    // A second distinct session from the same IP exceeds max_connections_per_ip = 1.
+    let post_b_same_ip = format!(
+        "POST /online HTTP/1.1\r\nHost: {relay_addr}\r\nOrigin: https://porsche.nfs.place\r\nX-Forwarded-For: 198.51.100.1\r\nContent-Length: 39\r\nConnection: close\r\n\r\nactive fedcba9876543210fedcba9876543210"
+    );
+    let (status, _) = tokio::task::spawn_blocking(move || http_request(relay_addr, &post_b_same_ip)).await.unwrap();
+    assert_eq!(status, 429);
+
+    // Another client IP gets its own slot.
+    let post_b_other_ip = format!(
+        "POST /online HTTP/1.1\r\nHost: {relay_addr}\r\nOrigin: https://porsche.nfs.place\r\nX-Forwarded-For: 198.51.100.2\r\nContent-Length: 39\r\nConnection: close\r\n\r\nactive fedcba9876543210fedcba9876543210"
+    );
+    let (status, body) = tokio::task::spawn_blocking(move || http_request(relay_addr, &post_b_other_ip)).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "{\"online\":2}");
+
+    // Leaving decrements immediately.
+    let leave_a = format!(
+        "POST /online HTTP/1.1\r\nHost: {relay_addr}\r\nOrigin: https://porsche.nfs.place\r\nX-Forwarded-For: 198.51.100.1\r\nContent-Length: 38\r\nConnection: close\r\n\r\nleave 0123456789abcdef0123456789abcdef"
+    );
+    let (status, body) = tokio::task::spawn_blocking(move || http_request(relay_addr, &leave_a)).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "{\"online\":1}");
+
+    server.abort();
+}

@@ -44,7 +44,7 @@ def build(output: Path, site_url: str | None = None):
     if base:
         robots += f'Sitemap: {base}sitemap.xml\n'
     (output / 'robots.txt').write_text(robots)
-    for name in ('porsche-993-alpine.webp', 'favicon.svg', 'game.html'):
+    for name in ('porsche-993-alpine.webp', 'favicon.svg', 'game.html', 'online.mjs'):
         shutil.copyfile(WEB / name, output / name)
     shutil.copyfile(ROOT / 'LICENSE', output / 'LICENSE')
     tailwind_license = (WEB / 'node_modules/tailwindcss/LICENSE').read_text()
